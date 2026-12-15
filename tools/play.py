@@ -15,9 +15,23 @@ from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_scene_cfg, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP
-from partymimic.motion import CONTROL_DT, MotionLib, load_npz
+from partymimic.motion import CONTROL_DT, MotionLib, load_npz, sparse5_bodies
 from partymimic.robot import get_robot
 from partymimic.rotations import mat_to_quat
+
+
+def add_keypoints(scene, robot):
+    """Attach landmarks to the display model in the policy's sparse5 order (after the pelvis)."""
+    for i, index in enumerate(sparse5_bodies(robot.tracked_bodies)[1:]):
+        name = robot.tracked_bodies[index]
+        body = scene.spec.body(f"robot/{name}")
+        pos = (0, 0, 0)
+        if i == 0:  # Head orientation comes from the torso; draw it at the head when the model locates it.
+            pos = next((g.pos for g in body.geoms if g.name == "robot/head_collision"), pos)
+        body.add_site(name=f"point_{name}", type=mujoco.mjtGeom.mjGEOM_SPHERE,
+                      pos=pos, size=[0.085 if i == 0 else 0.052], rgba=[0.2, 1, 0.1, 1], group=0)
+        body.add_site(name=f"direction_{name}", type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                      fromto=[*pos, pos[0] + 0.15, pos[1], pos[2]], size=[0.011], rgba=[0.2, 1, 0.1, 1], group=0)
 
 
 def show_frame(viewer, model, data, ghost, options, perturb, reference_qpos, env):
@@ -38,7 +52,7 @@ def show_frame(viewer, model, data, ghost, options, perturb, reference_qpos, env
 
 
 @torch.no_grad()
-def play(checkpoint: Path, clip: Path, loop: bool):
+def play(checkpoint: Path, clip: Path, loop: bool, keypoints: bool = False):
     dev = "cuda:0"
     print(f"Loading {checkpoint.name} and {clip.name}...", flush=True)
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -60,7 +74,10 @@ def play(checkpoint: Path, clip: Path, loop: bool):
     pi = networks.load_tracking_policy(ck, robot, mdp, motion, dev)
     # The display scene can show the first pose while Warp compiles the physics kernels.
     sim_cfg = make_sim(robot)
-    model = Scene(make_scene_cfg(robot, 1), device="cpu").compile()
+    display_scene = Scene(make_scene_cfg(robot, 1), device="cpu")
+    if keypoints:
+        add_keypoints(display_scene, robot)
+    model = display_scene.compile()
     sim_cfg.mujoco.apply(model)
     data, ghost = mujoco.MjData(model), mujoco.MjData(model)
     # One free base followed by the robot's joints, in the simulator's joint order.
@@ -89,7 +106,10 @@ def play(checkpoint: Path, clip: Path, loop: bool):
                 model.geom_size[:] = env.sim.model.geom_size[0].cpu().numpy()
                 data.mocap_pos[:] = env.sim.data.mocap_pos[0].cpu().numpy()
                 data.mocap_quat[:] = env.sim.data.mocap_quat[0].cpu().numpy()
-        viewer.set_texts((None, None, "Solid: policy    Blue: reference", None))
+        legend = "Solid: policy    Blue: reference"
+        if keypoints:
+            legend += "    Green: tracked landmarks"
+        viewer.set_texts((None, None, legend, None))
         print(f"Playing {clip.name} on {robot.name}.", flush=True)
         hist = None
         while viewer.is_running():
@@ -115,5 +135,6 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path, help="Training checkpoint (.pt)")
     parser.add_argument("--motion", required=True, type=Path, help="One clip retargeted to the checkpoint's robot")
     parser.add_argument("--loop", action="store_true", help="Restart the clip when tracking ends")
+    parser.add_argument("--keypoints", action="store_true", help="Mark the head, wrists and ankles on both robots")
     cli = parser.parse_args()
-    play(cli.checkpoint, cli.motion, cli.loop)
+    play(cli.checkpoint, cli.motion, cli.loop, cli.keypoints)
