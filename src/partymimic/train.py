@@ -12,6 +12,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import time
 
+from partymimic.training_console import report
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ON = argparse.BooleanOptionalAction
 
@@ -236,6 +238,8 @@ if args.kp_aux is None:
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
 assert not (args.resume and args.init), "--resume or --init"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
+report("start", "载入训练环境", robot=args.robot, interface=args.interface, motion=args.motion_dir or "机器人默认动作库",
+       log_dir=args.log_dir, iterations=args.iterations, kp_aux=args.kp_aux > 0)
 
 import torch
 import torch.nn as nn
@@ -300,6 +304,7 @@ if args.dr_torsion:
 if _dr:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **_dr))
 J = robot.num_joints
+report("stage", "加载动作库与运动学模型", motion=args.motion_dir or robot.motion_dir)
 kin = Kinematics(robot, dev)
 if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
     from partymimic.terrain_infer import build as build_terrain
@@ -307,6 +312,7 @@ if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.mot
     print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
+report("stage", f"动作库已加载 · {len(motion.names)} clips，初始化网络", clips=len(motion.names))
 if args.terrain:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
@@ -348,6 +354,7 @@ Q0 = torch.tensor(robot.default_joint_pos_list(), device=dev)
 
 def fit_kp2q(dst: networks.FrozenMLP) -> None:
     """--kp_skip: fit kp2q (goal -> q_ref(f+1) - q0) on all library frames but a held-out 5%, then copy it into dst."""
+    report("stage", "五点到关节角预训练 (kp2q)", target=args.kp_steps)
     g = torch.Generator(device=dev).manual_seed(args.seed)
     perm = torch.randperm(motion.num_frames, device=dev, generator=g)
     val, tr = perm[: motion.num_frames // 20], perm[motion.num_frames // 20 :]
@@ -365,6 +372,8 @@ def fit_kp2q(dst: networks.FrozenMLP) -> None:
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
+        if (step + 1) % 100 == 0 or step + 1 == args.kp_steps:
+            report("count", count=step + 1)
     with torch.no_grad():
         se, se0 = torch.zeros(J, device=dev), torch.zeros(J, device=dev)
         for s in range(0, len(val), 65536):
@@ -375,6 +384,8 @@ def fit_kp2q(dst: networks.FrozenMLP) -> None:
     print(f"--kp_skip: kp2q fit in {time.time() - t0:.0f} s, held-out joint RMS {rms.mean():.4f} rad (max {rms.max():.4f}; "
           f"default pose {rms0.mean():.4f})", flush=True)
     dst.load_from(net, mu, sd)
+    kp_result = f"kp2q 验证 RMS {rms.mean().item():.4f} rad · 耗时 {time.time() - t0:.0f}s"
+    report("stage", "准备策略与优化器", kp_result=kp_result)
 
 
 if args.kp_skip:
@@ -1097,6 +1108,7 @@ def policy_update():
 
 
 # ------------------------------------------------------------------------------------------------
+report("stage", "初始化 MuJoCo / Warp", completed=start_it)
 sim_cfg = make_sim(robot)
 # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
@@ -1234,9 +1246,9 @@ def collect_graphed_step():
 
 
 @torch.no_grad()
-def collect(n_steps: int, stats: dict):
+def collect(n_steps: int, stats: dict, *, prefill: bool = False):
     global sim_steps
-    for _ in range(n_steps):
+    for step in range(n_steps):
         core = collect_graphed_step()
         sim_steps += args.num_envs
         stats["r"].append(core["r_mean"].clone())
@@ -1245,6 +1257,8 @@ def collect(n_steps: int, stats: dict):
         # every step appends; steps without an ended episode carry NaN means (skipped in the log)
         for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
             stats[k_s].append(core[k_c].clone())
+        if prefill:
+            report("count", count=step + 1)
 
 
 assert not env.push_enabled, "the collection graph: no pushes"
@@ -1443,7 +1457,8 @@ else:
 
 
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
-collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
+report("stage", "预填充 replay buffer（含采样编译）", target=args.warmup_steps)
+collect(args.warmup_steps, stats, prefill=True)  # resumed runs refill the replay buffer too
 if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
@@ -1486,6 +1501,8 @@ if RESUME_CTRL is not None:
     print(f"--resume: LR trigger at {DECAY_AT[0]}", flush=True)
 
 
+first_policy_it = max(start_it, args.wm_only_iters)
+training_phase = ""
 for it in range(start_it, args.iterations):
     if it == args.gc_den_ref_it:
         GC_REF_ON.zero_()
@@ -1516,6 +1533,8 @@ for it in range(start_it, args.iterations):
         torch.cuda.synchronize()
         PROF_T["collect"] += time.perf_counter() - _t
         _t = time.perf_counter()
+    if it == start_it:
+        report("stage", "首次 world model 更新（含编译）")
     for _ in range(args.wm_batches):
         l, e8 = wm_update_g()
     if PROFILE:
@@ -1528,6 +1547,9 @@ for it in range(start_it, args.iterations):
         print(f"policy updates start at iteration {POLICY_START}", flush=True)
         open(os.path.join(args.log_dir, "policy_start.txt"), "w").write(f"{POLICY_START}\n")
     if POLICY_START is not None and it >= POLICY_START:
+        if it == first_policy_it:
+            report("stage", "首次 policy 更新（含编译）")
+            training_phase = ""
         n_avg0 = int(pi_avg.n_averaged) if pi_avg is not None else 0
         with torch.cuda.device(ldev):
             if args.pipeline:
@@ -1553,6 +1575,19 @@ for it in range(start_it, args.iterations):
             print(f"profile it {it + 1}: collect {1000 * PROF_T['collect'] / k:.1f} ms, world model "
                   f"{1000 * PROF_T['wm'] / k:.1f} ms, policy {1000 * PROF_T['pi'] / k:.1f} ms per iteration", flush=True)
             PROF_T.update(collect=0.0, wm=0.0, pi=0.0, n=0)
+    policy_active = it >= first_policy_it
+    policy_graph = critic_fit_g if args.pipeline else policy_update_g
+    steady = wm_update_g.graph is not None and (not policy_active or policy_graph.graph is not None)
+    phase = "世界模型训练"
+    if not steady:
+        phase = "训练预热与 CUDA Graph 捕获"
+    elif policy_active:
+        phase = "策略与世界模型联合训练"
+    if phase != training_phase:
+        phase_end = args.iterations if policy_active else min(args.wm_only_iters, args.iterations)
+        report("stage", phase, phase_end=phase_end)
+        training_phase = phase
+    report("iteration", completed=it + 1, steady=steady, sim_steps=sim_steps)
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (NaN = no episode end)
@@ -1577,11 +1612,16 @@ for it in range(start_it, args.iterations):
             why = f"training return {row[12]:.3f} >= {args.lr_decay_ret}" if row[12] >= args.lr_decay_ret else f"deadline --lr_decay_by {args.lr_decay_by}"
             print(f"--lr_decay_ret: {why} at it {it + 1}: policy LR x{args.pi_lr_mult} -> x1 over {args.lr_decay_len} its", flush=True)
         log_f.flush()
+        kp_rms = KP_DIAG.item() if args.kp_aux > 0 else None
+        report("metrics", completed=it + 1, values=dict(wm_loss=row[3], wm_err8=row[4],
+               pi_loss=row[5] if policy_active else None, v_loss=row[6] if policy_active else None,
+               sim_rew=row[10], ep_len=row[11], ep_ret_norm=row[12], term_frac=row[13],
+               kp_aux_rms=kp_rms if policy_active else None))
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s"
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
-              + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
+              + (f" | kp_aux rms {kp_rms:.4f}" if kp_rms is not None else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG) if AL_DIAG is not None else "")
               + (f" | v_sat {float(V_SAT):.3f}" if args.v_clip > 0 else "")
               + (f" | skipped wm {int(WM_SKIP)} v {int(V_SKIP)}" if args.wm_guard > 0 or args.v_guard > 0 else "")
@@ -1629,3 +1669,4 @@ for it in range(start_it, args.iterations):
         break
 ckpt_wait(drain=True)  # every background checkpoint written (a failed write raises here: non-zero exit)
 CKPT_POOL.shutdown()
+report("stage", "训练结束")

@@ -443,6 +443,16 @@ def policy_kwargs(a_: dict, robot) -> dict:
     return kw
 
 
+def load_tracking_policy(ck: dict, robot, mdp, motion, device) -> Policy:
+    """Restore the policy for evaluation or live playback."""
+    args = ck["args"]
+    widths = lambda key: tuple(int(x) for x in args.get(key, "2048,1024,512,256").split(","))
+    pi = Policy(mdp.obs_dim, motion.goal_dim(args["goal_frames"]), robot.num_joints, hist=args["hist"],
+                enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"), **policy_kwargs(args, robot))
+    pi.load_state_dict(ck["pi"])
+    return pi.to(device).eval()
+
+
 def policy_ref_skip(a_: dict, robot):
     """Policy(ref_skip=...) argument of a run with the training arguments ``a_`` (None without --pi_ref_skip, and with
     --interface sparse5, whose goal has no joint positions: the action base is the default pose q0)."""

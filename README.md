@@ -36,6 +36,10 @@ mkdir -p deploy && uv run python tools/export_deploy_onnx.py logs/g1/last.pt dep
 SIM2REAL=<sim2real checkout, tools/sim2real.patch applied> bash scripts/eval.sh logs/g1/last.pt eval/g1 g1
 ```
 
+`scripts/train.sh` shows a live terminal panel with startup phases, iteration progress and tracking metrics.
+During first-time compilation the panel shows elapsed time. Metrics update every `--log_every` iterations (default 50).
+The run directory contains the full `stdout.log` and `train_log.csv`. Redirecting stdout selects plain text.
+
 Common options: `--ref_enc xattn` (cross-attention reference encoder; on 24 GB add `--pi_batch 1024`),
 `--interface sparse5` (pelvis, torso, wrist and ankle poses instead of joint angles), `--terrain` (static boxes,
 seats, stairs and walls inferred per clip and checked on the first run), `--pipeline` (two GPUs),

@@ -48,7 +48,6 @@ from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
-from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import RobotSpec, get_robot
 import partymimic.grip as grip
 import partymimic.terrain as terrain
@@ -105,11 +104,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     K, Hh = a_["goal_frames"], a_["hist"]
     assert a_.get("interface", "joint") == motion.interface, "checkpoint and the run's args.json differ in --interface"
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
-    widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
-    pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
-                dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
-    pi.load_state_dict(ck["pi"])
-    pi.eval()
+    pi = networks.load_tracking_policy(ck, robot, mdp, motion, dev)
     ids = torch.arange(N, device=dev)
     env.done_eval[:] = False
     env.failed_eval[:] = False
