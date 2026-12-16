@@ -33,7 +33,7 @@ from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
-from partymimic.motion import MotionLib
+from partymimic.motion import MotionLib, motion_path
 from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import get_robot
 
@@ -47,7 +47,7 @@ _run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
 is_dual = _run_args.get("interface") == "sparse5_velocity"
 robot = get_robot(args.robot or ("g1mj" if is_dual else "g1"))
 kin = Kinematics(robot, dev)
-motion_dir = args.motion_dir or (_run_args.get("motion_dir") if is_dual else None) or robot.motion_dir
+motion_dir = args.motion_dir or motion_path(_run_args if is_dual else {}, robot.motion_dir)
 motion = MotionLib.from_dir(motion_dir, robot, kin, dev, labelled=is_dual)
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)

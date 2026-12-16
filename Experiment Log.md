@@ -47,14 +47,22 @@
 ### 12.15第一版
 问题
 
-- 1.可以完成行走任务，但是整体效果不好，姿势很奇怪  
-- 2.策略整体表现不好，对于motion的跟踪效果很差  
+- 1.可以完成行走任务，但是整体效果不好，姿势很奇怪（怀疑是从bones seeds中分出来的行走motion本身就很奇怪）  
+- 2.策略整体表现不好，五点式模式中对于motion的跟踪效果很差  
 
 分析与优化方向  
 1.感觉这一套方案是可行的，继续优化，感觉能得到不错的效果  
-2.收集行走的数据motion（使用已经训好的忙走的策略，在mujoco中跑，产生motion），不再从bones seeds 中分类出行走motion，数据集大小需要考虑  
-3.似乎partymimic 的baseline对于整体跟踪就一般（可能是因为没用transformer的版本？）
+2.收集行走的数据motion（使用已经训好的盲走策略，跑出motion），不再从bones seeds 中分类出行走motion，bones seeds数据集全部用来generalmotion模式的训练，但是行走需要的数据集大小、规模需要考虑  
+3.似乎partymimic 的baseline对于整体跟踪就一般（可能是因为没用transformer的版本？）后续可以考虑使用transformer版本
+4.可以考虑加入编码器，通过历史信息对于机器人base velocity编码（监督学习方式），然后进入观测，让机器人能够知道自身当前的速度
  
+### 12.16第二版
+修改内容  
+1.加入transformer编码器  
+2.加入速度的状态估计  
+3.使用已有策略，生成速度motion，仅供Velocity motion 使用，原本的bones seed motion全部供general motion训练使用
+
+
 
 
 

@@ -15,7 +15,9 @@ dependencies = [
   "mjlab>=1.6.0",
   "torch>=2.7.0",
   "matplotlib",
+  "onnxruntime>=1.18",
   "pillow",
+  "pyyaml",
   "rich",
 ]
 

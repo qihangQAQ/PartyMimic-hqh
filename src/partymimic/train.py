@@ -20,6 +20,8 @@ ON = argparse.BooleanOptionalAction
 parser = argparse.ArgumentParser()
 parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, g1)")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
+parser.add_argument("--general_motion_dir", help="sparse5_velocity: directory of control_mode=0 NPZ clips")
+parser.add_argument("--velocity_motion_dir", help="sparse5_velocity: directory of control_mode=1 NPZ clips")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None, help="last.pt of a run to continue")
@@ -147,9 +149,12 @@ parser.add_argument("--v_guard", type=float, default=5.0,
                     help="skip a critic minibatch step whose loss exceeds this x its running mean (0 = off)")
 parser.add_argument("--ckpt_at", type=str, default="",
                     help="comma-separated iterations with an extra policy checkpoint (evaluation along a long run)")
-parser.add_argument("--ref_enc", type=str, default="mlp", choices=("mlp", "xattn"),
+parser.add_argument("--ref_enc", type=str, default="mlp", choices=("mlp", "xattn", "dual_transformer"),
                     help="motion encoder: mlp = enc(goal); xattn = dynamics-conditioned cross-attention, a causal "
-                         "Transformer over the observation history queries the goal frames (RGMT)")
+                         "Transformer over the observation history queries the goal frames (RGMT); dual_transformer = "
+                         "shared state Transformer, planar velocity estimator and independent motion/velocity attention")
+parser.add_argument("--vel_est_weight", type=float, default=1.0,
+                    help="dual_transformer: weight of supervised heading-frame base velocity MSE (both modes)")
 parser.add_argument("--xattn_dim", type=int, default=128)
 parser.add_argument("--xattn_heads", type=int, default=4)
 # ---- world model ----
@@ -236,6 +241,28 @@ parser.add_argument("--grip_w", type=str, default="3,1,2,0.5,1,1",
 parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight of the load estimator's regression loss")
 args = parser.parse_args()
 DUAL = args.interface == "sparse5_velocity"
+DUAL_TRANSFORMER = args.ref_enc == "dual_transformer"
+motion_label = args.motion_dir or "机器人默认动作库"
+if args.general_motion_dir is not None or args.velocity_motion_dir is not None:
+    if not DUAL:
+        parser.error("separate motion directories require --interface sparse5_velocity")
+    if args.motion_dir is not None:
+        parser.error("use either --motion_dir or the --general_motion_dir and --velocity_motion_dir pair")
+    if not args.general_motion_dir or not args.velocity_motion_dir:
+        parser.error("provide both --general_motion_dir and --velocity_motion_dir")
+    if os.path.realpath(args.general_motion_dir) == os.path.realpath(args.velocity_motion_dir):
+        parser.error("use --motion_dir for a single mixed directory")
+    for directory in (args.general_motion_dir, args.velocity_motion_dir):
+        if not os.path.isdir(directory):
+            parser.error(f"motion directory does not exist: {directory}")
+    motion_label = f"General: {args.general_motion_dir} | Velocity: {args.velocity_motion_dir}"
+if DUAL_TRANSFORMER:
+    if not DUAL:
+        parser.error("--ref_enc dual_transformer requires --interface sparse5_velocity")
+    if not math.isfinite(args.vel_est_weight) or args.vel_est_weight < 0:
+        parser.error("--vel_est_weight must be finite and nonnegative")
+    if args.xattn_dim <= 0 or args.xattn_dim % 2 or args.xattn_heads <= 0 or args.xattn_dim % args.xattn_heads:
+        parser.error("--xattn_dim must be positive, even and divisible by --xattn_heads")
 if DUAL:
     if args.robot != "g1mj" or args.grip or args.obs_err != "none":
         parser.error("sparse5_velocity uses --robot g1mj without --grip or --obs_err")
@@ -251,7 +278,7 @@ if args.kp_aux is None:
 assert sparse or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux require a sparse5 interface"
 assert not (args.resume and args.init), "--resume or --init"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
-report("start", "载入训练环境", robot=args.robot, interface=args.interface, motion=args.motion_dir or "机器人默认动作库",
+report("start", "载入训练环境", robot=args.robot, interface=args.interface, motion=motion_label,
        log_dir=args.log_dir, iterations=args.iterations, kp_aux=args.kp_aux > 0)
 
 import torch
@@ -263,7 +290,7 @@ from partymimic.dr import XiLayout
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, inv_dim, unflatten_state
-from partymimic.motion import CONTROL_DT, MotionLib
+from partymimic.motion import CONTROL_DT, MotionLib, motion_path
 import partymimic.networks as networks
 import partymimic.rotations as rotations
 from partymimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
@@ -318,17 +345,20 @@ if args.dr_torsion:
 if _dr:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **_dr))
 J = robot.num_joints
-report("stage", "加载动作库与运动学模型", motion=args.motion_dir or robot.motion_dir)
+motion_dir = motion_path(vars(args), robot.motion_dir)
+report("stage", "加载动作库与运动学模型", motion=motion_label if DUAL else motion_dir)
 kin = Kinematics(robot, dev)
-if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
+if args.terrain:
     from partymimic.terrain_infer import build as build_terrain
 
-    print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, labelled=DUAL)
+    for directory in motion_dir if isinstance(motion_dir, tuple) else (motion_dir,):
+        if not os.path.exists(os.path.join(directory, "terrain.json")):
+            print("terrain_infer:", json.dumps(build_terrain(directory, args.robot)), flush=True)
+motion = MotionLib.from_dir(motion_dir, robot, kin, dev, labelled=DUAL)
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 report("stage", f"动作库已加载 · {len(motion.names)} clips，初始化网络", clips=len(motion.names))
 if args.terrain:
-    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
+    print(f"terrain: {motion.set_terrain(motion_dir)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
@@ -442,6 +472,7 @@ GC_DIAG = torch.zeros(3, device=ldev)  # --v_gcons: relative squared error of gr
 GC_DEN_REF = torch.zeros((), device=ldev)  # --gc_den_floor: average of the mean squared target before --gc_den_ref_it
 GC_REF_ON = torch.ones((), device=ldev)  # 1 while that average is taken
 KP_DIAG = torch.zeros(1, device=ldev)  # --kp_aux: RMS error (rad) of the latent's joint-position prediction
+VEL_EST_MSE = torch.zeros((), device=ldev)  # current replay states, before taking an action
 # long-training guards (inside the graphs): running means of the world-model / critic losses (--wm_guard / --v_guard),
 # skipped steps since the last log line, and the share of the critic's unclipped outputs beyond --v_clip (EMA)
 WM_EMA, WM_SKIP = torch.zeros((), device=dev), torch.zeros((), device=dev)
@@ -590,7 +621,8 @@ elif args.init:
     try:
         wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     except RuntimeError as e:
-        skip = {"log_dir", "motion_dir", "motion_prior", "init", "resume", "iterations", "seed", "ckpt_every", "ckpt_at"}
+        skip = {"log_dir", "motion_dir", "general_motion_dir", "velocity_motion_dir", "motion_prior",
+                "init", "resume", "iterations", "seed", "ckpt_every", "ckpt_at"}
         diff = {k: v for k, v in ck.get("args", {}).items() if k not in skip and k in vars(args) and getattr(args, k) != v}
         raise SystemExit(f"--init {args.init}: the networks differ from this run's ({str(e).splitlines()[0]}); "
                          f"options of the checkpoint that differ from this run: {diff}") from e
@@ -635,17 +667,21 @@ def _wm_err(S_hat, s1, mask):
 
 
 def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z):
-    a = pi(o_hist, g, z)
+    if DUAL_TRANSFORMER:
+        a, latent, estimate = pi.forward_dual(o_hist, g)
+    else:
+        a = pi(o_hist, g, z)
+        latent = estimate = None
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, o_hist, f1
+    return S1, a, o_hist, f1, latent, estimate
 
 
 def _imag_goals(f):
     """Goals of the reference frames f .. f + H (they do not depend on the imagined states) and the policy's motion
-    latents of the first H, each as one batched pass (None with --ref_enc xattn, whose latent depends on the state)."""
+    latents of the first H, each as one batched pass (None for state-dependent attention encoders)."""
     fs = (f.unsqueeze(0) + torch.arange(HZ + 1, device=f.device).unsqueeze(1)).flatten()
     G = motion.goal(fs, K).view(HZ + 1, f.shape[0], -1)
     if args.ref_enc != "mlp":
@@ -996,7 +1032,9 @@ def policy_step():
         if GRIP:
             xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
             XNs.append(xi_n)
-        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
+        S, a_prev, o_hist, f, latent, estimate = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
+        if DUAL_TRANSFORMER and t == 0:
+            latent0, estimate0 = latent, estimate
         if GRIP:
             gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
             RG.append(rg)
@@ -1033,10 +1071,16 @@ def policy_step():
         l_sil = (wgt * (((As[0] - a_rec) * ALPHA) ** 2).mean(-1)).mean()
         loss = loss + args.sil * l_sil
         SIL_DIAG[1].copy_(l_sil.detach())
+    if DUAL_TRANSFORMER:
+        # S0 is measured at the last frame of o_hist0. Never supervise on a command or imagined velocity.
+        l_vel = (estimate0 - dual.heading_xy(S0).detach()).square().mean()
+        loss = loss + args.vel_est_weight * l_vel
+        VEL_EST_MSE.copy_(l_vel.detach())
     if args.kp_aux > 0 and PI_COUNTS[0]:
         # Starts are ordered by mode, so only general clips supervise the auxiliary head.
         n_kp = PI_COUNTS[0]
-        q_hat = pi.aux(pi.latent(o_hist0[:n_kp], G_all[0, :n_kp]))
+        z_kp = latent0[:n_kp] if DUAL_TRANSFORMER else pi.latent(o_hist0[:n_kp], G_all[0, :n_kp])
+        q_hat = pi.aux(z_kp)
         l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"][:n_kp], K)] - Q0).flatten(1)) ** 2).mean()
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())
@@ -1496,7 +1540,7 @@ if start_it == 0:
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
                 + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
-                + ("," + ",".join(dual.METRICS) if DUAL else "") + "\n")  # fmt: skip
+                + ("," + ",".join(dual.METRICS) if DUAL else "") + (",vel_est_rmse" if DUAL_TRANSFORMER else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 LOG_SKIP = "wm_skip" in open(log_path).readline()
@@ -1591,6 +1635,8 @@ for it in range(start_it, args.iterations):
         if pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+        if DUAL_TRANSFORMER:
+            agg.setdefault("vel_est", []).append(VEL_EST_MSE.clone())
     elif args.pipeline:
         PIPE.recv_actor()
     if args.pipeline:
@@ -1635,6 +1681,8 @@ for it in range(start_it, args.iterations):
         if LOG_ALLOC:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
         mode_stats = dual.summarize(stats["modes"]) if DUAL else {}
+        if DUAL_TRANSFORMER:
+            mode_stats["vel_est_rmse"] = math.sqrt(mean(agg["vel_est"])) if agg.get("vel_est") else float("nan")
         extra.extend(mode_stats.values())
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
@@ -1652,6 +1700,7 @@ for it in range(start_it, args.iterations):
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s"
               + (" | general {general_share:.1%} ret {general_ep_ret:.3f} velocity {velocity_share:.1%} ret {velocity_ep_ret:.3f}"
                  " xy_err {vel_xy_err:.3f} yaw_err {vel_yaw_err:.3f}".format(**mode_stats) if DUAL else "")
+              + (f" | vel_est_rmse {mode_stats['vel_est_rmse']:.4f} m/s" if DUAL_TRANSFORMER else "")
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (f" | kp_aux rms {kp_rms:.4f}" if kp_rms is not None else "")

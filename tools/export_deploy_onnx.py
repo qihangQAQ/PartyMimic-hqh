@@ -331,7 +331,7 @@ def main() -> None:
 
     kin = Kinematics(SPEC, "cpu")
     # a few clips of the training library are enough for the checks
-    md = Path(args.get("motion_dir") or SPEC.motion_dir)
+    md = Path(args.get("general_motion_dir") or args.get("motion_dir") or SPEC.motion_dir)
     if not md.is_dir():  # trained on another machine
         md = Path(os.environ.get("MOTION_DIR", SPEC.motion_dir))
     files, loader = sorted(md.glob(SPEC.motion_glob))[:8], SPEC.load_motion

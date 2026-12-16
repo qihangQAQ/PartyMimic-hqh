@@ -47,7 +47,7 @@ from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
-from partymimic.motion import MotionLib
+from partymimic.motion import MotionLib, motion_path
 from partymimic.robot import RobotSpec, get_robot
 from partymimic import dual
 import partymimic.grip as grip
@@ -90,7 +90,7 @@ if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion_dir = args.motion_dir or (_run_args.get("motion_dir") if is_dual else None) or robot.motion_dir
+motion_dir = args.motion_dir or motion_path(_run_args if is_dual else {}, robot.motion_dir)
 motion = MotionLib.from_dir(motion_dir, robot, kin, dev, labelled=is_dual)
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 terrain.enabled = bool(_run_args.get("terrain"))
@@ -120,14 +120,22 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     hist = None
     if is_dual:
         errors = torch.zeros(N, 2, device=dev)
+    if pi.dual_transformer:
+        vel_est_se = torch.zeros(N, device=dev)
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     while not bool(env.done_eval.all()):
         S = env.state()
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
         goal = motion.goal(env.f, K)
-        a = pi(hist, goal)
         alive = ~env.done_eval.clone()
+        if pi.dual_transformer:
+            a, _, estimate = pi.forward_dual(hist, goal)
+            # The estimate describes the state before the action, unlike tracking errors below.
+            mse = (estimate - dual.heading_xy(S)).square().mean(-1)
+            vel_est_se += torch.where(alive, mse, 0.0)
+        else:
+            a = pi(hist, goal)
         if record:
             from partymimic.rotations import mat_to_quat
 
@@ -162,6 +170,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             if select.any():
                 res[name] = {"norm_return": norm[select].mean().item(),
                              "fail_rate": env.failed_eval[select].float().mean().item()}
+                if pi.dual_transformer:
+                    mse = vel_est_se[select].sum() / steps[select].sum().clamp_min(1)
+                    res[name]["vel_est_rmse"] = mse.sqrt().item()
                 if mode:
                     xy, yaw = (errors[select].sum(0) / steps[select].sum().clamp_min(1)).tolist()
                     res[name].update(vel_xy_err=xy, vel_yaw_err=yaw)

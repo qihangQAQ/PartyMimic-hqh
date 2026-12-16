@@ -45,6 +45,130 @@ Common options: `--ref_enc xattn` (cross-attention reference encoder; on 24 GB a
 seats, stairs and walls inferred per clip and checked on the first run), `--pipeline` (two GPUs),
 `--init <run>/last.pt` (fine-tune). `uv run python -m partymimic.train -h` lists all.
 
+### G1 BlindWalk in MuJoCo
+
+Run the 29-DoF velocity teacher on flat ground from the project root. The viewer loads
+`checkpoints/g1_blind_walk/` and runs locally without robot communication or motion recording.
+
+```bash
+uv run python tools/play_blind_walk.py                       # ONNX, as deployed
+uv run python tools/play_blind_walk.py --backend torchscript  # same policy exported to PyTorch
+```
+
+Hold **W/S** for forward/backward (+1.0/−0.6 m/s), **A/D** for left/right (+0.5/−0.5 m/s),
+and **Q/E** to turn left/right (+1/−1 rad/s). Combine keys to walk and turn. Release the keys
+or press **Space** to stop, **R** to reset, and **Esc** to exit. The plots compare the command
+(red) with measured pelvis velocity in the heading frame (blue) over the last 10 seconds.
+
+The policy runs at 50 Hz with five frames of history per observation term. The simulator uses
+the G1 MJCF with the teacher's gains, initial pose and actuator limits. It updates joint targets
+every 1 ms, limiting each change to 0.02 rad as in the BlindWalk deployment controller.
+Run the CPU checks with `uv run python -m unittest discover -s tests -p test_blind_walk.py`.
+
+### Convert BONES-SEED G1 to General motions
+
+Run from the project root. The converter streams the archive on CPU and checks each clip
+against `data/raw/bones/metadata/seed_metadata_v004.csv`. It includes mirrors and walking
+motions. All output clips use 50 Hz and `control_mode=0` with no velocity command.
+
+```bash
+uv run python tools/data/generate_general_motion.py --limit 32  # optional preview in data/bones_general_preview/
+uv run python tools/data/generate_general_motion.py             # full conversion
+uv run python tools/data/generate_general_motion.py --resume    # after an interruption
+```
+
+The default source is `~/datasets/zry_20261215/zry_code/PartyMimic/data/raw/bones/g1.tar.gz`.
+Override the paths with `--src`, `--metadata` and `--output`. The full run writes training clips
+to `data/bones_general_processed/motions/` and clips shorter than 33 frames to the sibling
+`short/` directory. See `metadata/manifest.csv`, `analysis/summary.json` and `analysis/issues.csv`
+under the output directory. Resuming rereads the gzip stream and validates completed clips.
+
+### Collect and inspect G1 BlindWalk motions
+
+Run from the project root on a CUDA machine. The optional verification compares the batched
+TorchScript teacher against the native MuJoCo ONNX controller. Collection requires an empty
+output directory. Use a different `--output` for subsequent runs.
+
+```bash
+uv run python tools/data/generate_velocity_motion.py --verify
+uv run python tools/data/generate_velocity_motion.py --num_envs 1024 --hours 50 --test_hours 1.2 \
+  --clip_duration 20 --seed 42 --output data/blind_walk_processed
+uv run python tools/data/analyze_velocity_motion.py --root data/blind_walk_processed
+uv run python tools/play_velocity_motion.py
+uv run python tools/play_velocity_motion.py --dir data/blind_walk_processed/test
+uv run python tools/play_velocity_motion.py --motion data/blind_walk_processed/motions/blind_train_000000.npz
+```
+
+The viewer opens a random clip from `motions/` by default. **P/N** select the previous/next clip,
+**M** picks another random clip, **R** replays, **Space** pauses and **Left/Right** step while paused.
+Red shows the command and blue shows measured velocity when available.
+
+The defaults assign 1,000 independent worlds to `motions/` and 24 to `test/` on flat ground.
+Each world warms up for 2 s. Command segments last 0.5–15 s and include full stops, steps,
+smooth changes and long holds. Splitting the recording every 20 s preserves policy history,
+joint targets and commands. Invalid clips trigger a reset and warm-up for the affected world.
+The collector rounds each quota up to whole clips and replaces rejected recordings.
+Use `--test_hours 0` for a single pool. This workflow writes only velocity motions and their reports.
+
+Each 50 Hz NPZ has `control_mode=1`. Every row records the state and command used to compute
+that row's action, before integration. The first pelvis xy and yaw are zero in each clip.
+
+| Field | Shape | Convention |
+| --- | --- | --- |
+| `body_pos_w`, `body_quat_w` | T × 1 × 3, T × 1 × 4 | Pelvis position in metres, wxyz quaternion |
+| `joint_pos` | T × 29 | G1 SDK order, radians |
+| `velocity_command`, `velocity_actual` | T × 3 | Forward, left (m/s), yaw rate (rad/s) in pelvis heading coordinates |
+| `teacher_action` | T × 29 | Raw actor output in policy order, before scaling and target rate limits |
+
+`metadata/` contains the collection config with the joint mapping, a clip manifest, segment
+schedule and rejection log. Negative segment starts refer to a command carried over from the
+previous file. `analysis/` contains coverage plots, sample traces and tracking statistics.
+The low-response check uses complete, non-overlapping 1 s windows starting 0.5 s after a
+step or ramp ends and staying inside a single segment and clip. For pure translation it flags
+commands ≥0.2 m/s whose mean measured velocity vector has magnitude <0.05 m/s. For pure
+turns the thresholds are 0.4 and 0.1 rad/s respectively. Review `low_response.csv` for
+frame ranges and `*_response_by_speed.csv` for rates. The check preserves the original clips.
+
+### G1 dual Transformer
+
+Start a new run with labelled 50 Hz clips. Set `control_mode=0` for five-point tracking or
+`control_mode=1` for velocity control with a per-frame `velocity_command` of shape `[T, 3]` (vx, vy, yaw rate).
+The 70/30 split applies to both environments and policy batches.
+
+```bash
+run=logs/g1_dual_transformer_v2
+bash scripts/train.sh "$run" --robot g1mj \
+  --general_motion_dir data/bones_general_processed/motions \
+  --velocity_motion_dir data/blind_walk_processed/motions \
+  --interface sparse5_velocity --ref_enc dual_transformer --velocity_env_ratio 0.3 \
+  --num_envs 512 --buffer_steps 256 --pi_batch 256 --wm_batch 512 \
+  --vel_est_weight 1.0 --iterations 12000 --ckpt_every 2000
+```
+
+Pass both directories together for `sparse5_velocity`. The loader reads only top-level `*.npz` files
+in each directory, checks the mode of each clip and loads General first, then Velocity, sorted by filename
+within each directory. The sibling `short/` and `test/` directories stay out of training. For an existing
+mixed library, replace both flags with `--motion_dir path/to/mixed`. Keep the same directories and file
+order when resuming a run. Evaluation reads the saved paths unless you override them with `--motion_dir`.
+
+The full 338 h library needs about 21 GiB for motion tensors alone. On a 24 GiB GPU, try a smaller
+subset first to leave room for the simulator, networks and training buffers.
+
+The shared Transformer reads 10 frames of 93 proprioceptive features. Both modes supervise the base velocity
+estimate with the robot's measured heading-frame vx and vy. `--vel_est_weight` scales this MSE. Track
+`vel_est_rmse` (m/s) for estimation and `vel_xy_err` and `vel_yaw_err` for command tracking.
+The default 440 decoder inputs combine current proprioception (93), history (128), the detached estimate (2),
+the selected attention output (128), masked tracking errors (87) and two mode flags.
+
+```bash
+uv run python tools/play_dual.py --checkpoint "$run/last.pt" --mode 0 --motion path/to/clip.npz
+uv run python tools/play_dual.py --checkpoint "$run/last.pt" --mode 1
+uv run python tools/export_deploy_onnx.py "$run/last.pt" "$run/policy.onnx"
+```
+
+The export also writes `policy.velocity.onnx`, which needs only proprioceptive history and a velocity command.
+Existing MLP and `xattn` checkpoints keep their original architecture.
+
 <details><summary>Project-page recipe (the results tables and <code>checkpoints/g1_mlp.pt</code>, <code>rp1_mlp.pt</code>)</summary>
 
 ```bash

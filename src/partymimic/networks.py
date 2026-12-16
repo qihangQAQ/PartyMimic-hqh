@@ -100,11 +100,11 @@ class RunningNorm(nn.Module):
 AMP_DTYPE: torch.dtype | None = None
 
 
-def run_mlp(net: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def run_mlp(net: nn.Module, x: torch.Tensor, *args) -> torch.Tensor:
     if AMP_DTYPE is None:
-        return net(x)
+        return net(x, *args)
     with torch.autocast("cuda", dtype=AMP_DTYPE):
-        return net(x).float()
+        return net(x, *args).float()
 
 
 class WorldModel(nn.Module):
@@ -294,16 +294,89 @@ class XAttnEncoder(nn.Module):
         return self.ln_out(s).squeeze(1)
 
 
+class _HistoryBlock(nn.Module):
+    """Pre-norm causal self-attention over the proprioceptive history."""
+
+    def __init__(self, d, heads):
+        super().__init__()
+        self.norm = nn.LayerNorm(d)
+        self.attn = _MHA(d, heads)
+        self.ff = nn.Sequential(nn.LayerNorm(d), mlp(d, [4 * d], d, act=nn.SiLU))
+
+    def forward(self, x):
+        h = self.norm(x)
+        x = x + self.attn(h, h, causal=True)
+        return x + self.ff(x)
+
+
+class _CommandAttention(nn.Module):
+    """A single query reads either future keypoints or past robot states."""
+
+    def __init__(self, query_dim, d, heads):
+        super().__init__()
+        self.query = mlp(query_dim, [d], d, act=nn.SiLU)
+        self.attn = _MHA(d, heads)
+        self.norm1 = nn.LayerNorm(d)
+        self.ff = mlp(d, [2 * d], d, act=nn.SiLU)
+        self.norm2 = nn.LayerNorm(d)
+
+    def forward(self, features, tokens):
+        q = self.query(features).unsqueeze(1)
+        x = self.norm1(q + self.attn(q, tokens))
+        return self.norm2(x + self.ff(x)).squeeze(1)
+
+
+class DualTransformer(nn.Module):
+    """Proprioceptive state, supervised planar velocity and mutually exclusive commands."""
+
+    def __init__(self, proprio_dim, error_dim, frame_dim, hist, frames, d, heads):
+        super().__init__()
+        if d <= 0 or d % 2 or heads <= 0 or d % heads:
+            raise ValueError("dual_transformer needs a positive even xattn_dim divisible by xattn_heads")
+        self.proprio_dim, self.error_dim, self.frames = proprio_dim, error_dim, frames
+        self.proj = nn.Linear(proprio_dim, d)
+        self.register_buffer("pos_h", _sinusoid(hist, d))
+        self.history = nn.Sequential(_HistoryBlock(d, heads), _HistoryBlock(d, heads), nn.LayerNorm(d))
+        self.estimator = mlp(d, [64], 2, act=nn.SiLU)
+        self.motion_proj = mlp(frame_dim, [d], d, act=nn.SiLU)
+        self.register_buffer("pos_m", _sinusoid(frames, d))
+        self.motion = _CommandAttention(d + error_dim, d, heads)
+        self.velocity = _CommandAttention(d + 3 + 2 + 2, d, heads)
+        self.decoder_dim = proprio_dim + d + 2 + d + error_dim + 2
+
+    def forward(self, proprio, command, reference=None, errors=None):
+        tokens = run_mlp(self.history, self.proj(proprio) + self.pos_h)
+        h = tokens[:, -1]
+        prediction = run_mlp(self.estimator, h)
+        # Only the supervised loss updates the estimator. The actor still learns through h and tokens.
+        estimate = prediction.detach()
+        modes = command[:, -2:]
+        kp = modes[:, :1].bool()
+        target = torch.where(kp, 0.0, command[:, :3])
+        query = torch.cat((h, target, estimate, target[:, :2] - estimate), -1)
+        z = run_mlp(self.velocity, query, tokens)
+        if reference is not None:
+            future = run_mlp(self.motion_proj, reference.unflatten(-1, (self.frames, -1))) + self.pos_m
+            z_kp = run_mlp(self.motion, torch.cat((h, errors), -1), future)
+            z = torch.where(kp, z_kp, z)
+        else:  # velocity-only deployment: omit the entire motion branch
+            errors = proprio.new_zeros(proprio.shape[0], self.error_dim)
+        # G1 defaults: 93 current + 128 state + 2 estimate + 128 command + 87 errors + 2 masks.
+        x = torch.cat((proprio[:, -1], h, estimate, z, errors, modes), -1)
+        return x, z, prediction
+
+
 class Policy(nn.Module):
     """a = dec(enc(g), o_{t-9:t}); deterministic, latent z in R^32 bounded by tanh. ``ref_enc`` = "xattn": the latent is
-    XAttnEncoder(o_{t-9:t}, g) in R^xattn_dim instead (it depends on the state, so ``encode`` does not exist).
+    XAttnEncoder(o_{t-9:t}, g) in R^xattn_dim instead. With ``dual_transformer`` both command branches
+    use a shared proprioceptive state encoder and planar velocity estimator.
 
     ``ref_skip`` = (offset, q0, alpha) (--pi_ref_skip): reference-action skip connection,
     a = (q_ref(f+1) - q0) / alpha + dec(...), with q_ref(f+1) read from the raw (unnormalized) goal vector at
     ``offset``; the network only learns the correction to tracking the reference with the PD controller.
 
     ``obs_err`` > 0 (--interface sparse5): the last obs_err entries of every observation are the keypoint error block
-    (mdp.MDP.kp_err); the reference encoder does not see it and the decoder gets it of the newest step only.
+    (mdp.MDP.kp_err). Only the newest step is used, including by the dual_transformer motion query.
 
     ``kp_skip`` = (alpha, hidden) (--kp_skip, sparse5): the reference-action skip with an estimated reference,
     a = kp2q(g) / alpha + dec(...), kp2q a FrozenMLP from the raw goal to q_ref(f+1) - q0, fit to the motion library
@@ -329,14 +402,22 @@ class Policy(nn.Module):
             self.register_buffer("ref_q0", torch.tensor(ref_skip[1], dtype=torch.float32))
             self.register_buffer("ref_alpha", torch.tensor(ref_skip[2], dtype=torch.float32))
         self.xattn = ref_enc == "xattn"
-        if self.xattn:
+        self.dual_transformer = ref_enc == "dual_transformer"
+        if self.dual_transformer:
+            if not velocity or not obs_err or grip_est or ref_skip is not None:
+                raise ValueError("dual_transformer requires the sparse5_velocity interface")
+            z_dim = xattn_dim
+            self.enc = DualTransformer(base - 6, hist * 6 + obs_err, self.ref_dim // goal_frames,
+                                       hist, goal_frames, xattn_dim, xattn_heads)
+        elif self.xattn:
             z_dim = xattn_dim
             self.enc = XAttnEncoder(base, self.ref_dim // goal_frames, goal_frames, hist, xattn_dim, xattn_heads)
         else:
             self.enc = mlp(self.ref_dim, list(enc_hidden), z_dim)
         self.z_dim = z_dim
         cmd_dim = z_dim + (dual.COMMAND_DIM if velocity else 0)
-        self.dec = mlp(cmd_dim + base * hist + obs_err + grip_est, list(dec_hidden), act_dim)
+        dec_dim = self.enc.decoder_dim if self.dual_transformer else cmd_dim + base * hist + obs_err + grip_est
+        self.dec = mlp(dec_dim, list(dec_hidden), act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
@@ -385,14 +466,31 @@ class Policy(nn.Module):
             raise ValueError("velocity_action requires sparse5_velocity")
         o = self.obs_norm(proprio)
         b = o.shape[0]
+        if self.dual_transformer:
+            command = torch.cat((velocity, o.new_zeros(b, 1), o.new_ones(b, 1)), -1)
+            x, _, _ = self.enc(o, command)
+            return run_mlp(self.dec, x)
         hist = torch.cat((o, o.new_zeros(b, self.hist, 6)), -1).flatten(1)
         x = torch.cat((o.new_zeros(b, self.z_dim), velocity, o.new_zeros(b, 1), o.new_ones(b, 1),
                        hist, o.new_zeros(b, self.obs_err)), -1)
         return run_mlp(self.dec, x)
 
+    def _dual_features(self, obs_hist, goal):
+        o = self._obs(obs_hist, goal)
+        p = self.enc.proprio_dim
+        errors = torch.cat((o[..., p:p + 6].flatten(1), o[:, -1, -self.obs_err:]), -1)
+        return self.enc(o[..., :p], goal[:, -dual.COMMAND_DIM:], self._normalized_goal(goal), errors)
+
+    def forward_dual(self, obs_hist, goal):
+        """Return the action and the two auxiliary outputs from the same forward pass."""
+        x, z, prediction = self._dual_features(obs_hist, goal)
+        return self._add_skip(run_mlp(self.dec, x), goal), z, prediction
+
     def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
+        if self.dual_transformer:
+            return self.forward_dual(obs_hist, goal)[0]
         o_n = self._obs(obs_hist, goal)
         o = o_n.flatten(-2)
         if self.obs_err:
@@ -408,11 +506,14 @@ class Policy(nn.Module):
             kp = goal[..., -2:-1].bool()
             v = torch.where(kp, 0.0, goal[..., -5:-2])
             z = torch.cat((torch.where(kp, z, 0.0), v, goal[..., -2:]), -1)
-        a = run_mlp(self.dec, torch.cat((z, o), -1))
+        return self._add_skip(run_mlp(self.dec, torch.cat((z, o), -1)), goal)
+
+    def _add_skip(self, a, goal):
         if self.ref_off is not None:
             q_ref = goal[..., self.ref_off : self.ref_off + a.shape[-1]]
             a = a + (q_ref - self.ref_q0) / self.ref_alpha
         if self.kp2q is not None:
+            kp = goal[..., -2:-1].bool() if self.velocity else None
             ref = torch.where(kp, goal[..., :self.ref_dim], 0.0) if self.velocity else goal
             skip = self.kp2q(ref) / self.kp_alpha
             a = a + (torch.where(kp, skip, 0.0) if self.velocity else skip)
@@ -427,6 +528,8 @@ class Policy(nn.Module):
 
     def latent(self, obs_hist: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
         """The reference latent the decoder gets (``encode(goal)``, or the cross-attention output on obs_hist)."""
+        if self.dual_transformer:
+            return self._dual_features(obs_hist, goal)[1]
         if not self.xattn:
             return self.encode(goal)
         o_n = self._obs(obs_hist, goal)

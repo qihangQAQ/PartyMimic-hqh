@@ -51,7 +51,8 @@ REPEAT_GAP = 0.05  # seconds
 
 
 class Keyboard:
-    def __init__(self):
+    def __init__(self, commands=KEY_COMMANDS):
+        self.commands = commands
         self.held = set()
         self.last_release = {}
         self.repeat_until = {}
@@ -73,7 +74,7 @@ class Keyboard:
                 self.clear()
                 if key == glfw.KEY_R:
                     self.reset = True
-            elif key in KEY_COMMANDS:
+            elif key in self.commands:
                 now = time.monotonic()
                 released = self.last_release.pop(key, None)
                 if released is not None and now - released <= REPEAT_GAP:
@@ -89,8 +90,21 @@ class Keyboard:
         repeating = {key for key, until in self.repeat_until.items() if now < until}
         cmd = torch.zeros(1, 3)
         for key in self.held | repeating:
-            cmd[0] += torch.tensor(KEY_COMMANDS[key])
+            cmd[0] += torch.tensor(self.commands[key])
         return cmd
+
+
+def measured_velocity(data):
+    """Signed pelvis heading velocities, matching dual.velocity_errors."""
+    R = data.body("robot/pelvis").xmat.reshape(3, 3)
+    x, y, z = R[:, 0]
+    length_sq = x * x + y * y
+    c, s = R[:2, 0] / np.sqrt(length_sq + 1e-9)
+    vx, vy = data.qvel[:2]
+    # Differentiate atan2(y, x) in world coordinates so pitch and roll do not bias yaw rate.
+    wx, wy, wz = R @ data.qvel[3:6]
+    yaw_rate = wz - z * (x * wx + y * wy) / max(length_sq, 1e-6)
+    return c * vx + s * vy, c * vy - s * vx, yaw_rate
 
 
 def load_motion(clip: Path, robot) -> MotionLib:
@@ -166,17 +180,7 @@ class Playback:
         return q[:, :3], R, v[:, :3], w, q[:, 7:], v[:, 6:]
 
     def measured_velocity(self):
-        """Signed pelvis heading velocities, matching dual.velocity_errors."""
-        R = self.data.body("robot/pelvis").xmat.reshape(3, 3)
-        x, y, z = R[:, 0]
-        length_sq = x * x + y * y
-        c, s = R[:2, 0] / np.sqrt(length_sq + 1e-9)
-        vx, vy = self.data.qvel[:2]
-        # The free joint stores local angular velocity. Differentiate atan2(y, x)
-        # using world angular velocity so pitch and roll do not bias the yaw rate.
-        wx, wy, wz = R @ self.data.qvel[3:6]
-        yaw_rate = wz - z * (x * wx + y * wy) / max(length_sq, 1e-6)
-        return c * vx + s * vy, c * vy - s * vx, yaw_rate
+        return measured_velocity(self.data)
 
     def step(self, command):
         if self.motion is None:
@@ -261,7 +265,7 @@ class Viewer:
         self.plots.draw(sidebar, context)
 
 
-def run(sim):
+def run(sim, *, commands=KEY_COMMANDS, velocity_title="Velocity"):
     # The passive viewer's key callback lacks release events. Own this window
     # so commands respond to press, release and focus changes on the control thread.
     if not glfw.init():
@@ -269,7 +273,7 @@ def run(sim):
     context = None
     try:
         velocity = sim.motion is None
-        mode = "Velocity" if velocity else "Five-point tracking"
+        mode = velocity_title if velocity else "Five-point tracking"
         window = glfw.create_window(1280, 800, f"PartyMimic | {mode}", None, None)
         if not window:
             raise SystemExit("GLFW could not create a MuJoCo window.")
@@ -279,7 +283,7 @@ def run(sim):
         glfw.swap_interval(0)
         context = mujoco.MjrContext(sim.model, mujoco.mjtFontScale.mjFONTSCALE_100)
         viewer = Viewer(window, sim)
-        keys = Keyboard()
+        keys = Keyboard(commands)
         glfw.set_key_callback(window, keys.on_key)
         glfw.set_window_focus_callback(window, keys.on_focus)
         hint = "Hold W/S, A/D, Q/E to drive. Space stops." if velocity else "Blue = reference, green = robot landmarks."

@@ -35,7 +35,10 @@ SOFT = 0.0  # --terrain_soft: edge width (m) of the scanned boxes; 0: hard edges
 def load(motion_dir: str, names: list[str], device: str) -> tuple[torch.Tensor, int]:
     """Boxes [num_clips, BOXES, BOX] of the library's clips (unused slots parked) and the number of terrain clips."""
     path = os.path.join(motion_dir, "terrain.json")
-    tj = json.load(open(path)) if os.path.exists(path) else {}
+    tj = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            tj = json.load(f)
     rows = [(list(tj.get(n, [])) + [list(PARK)] * BOXES)[:BOXES] for n in names]
     assert all(len(tj.get(n, [])) <= BOXES for n in names)
     return torch.tensor(rows, dtype=torch.float32, device=device), sum(bool(tj.get(n)) for n in names)

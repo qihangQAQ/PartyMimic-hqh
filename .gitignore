@@ -10,6 +10,7 @@ build_*.log
 logs/
 *.pt
 !checkpoints/*.pt
+!checkpoints/g1_blind_walk/exported/policy.pt
 # rendered videos and recorded trajectories (derived from CC BY-NC-ND LAFAN1 motions)
 *.mp4
 !docs/static/videos/*.mp4

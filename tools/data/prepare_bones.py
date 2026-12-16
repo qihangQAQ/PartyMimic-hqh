@@ -120,11 +120,15 @@ def targets(counts, limit):
     return [g, min(counts[1], limit - g)]
 
 
-def prepare(args, manifest, clips, goal):
+def g1_csv_header():
     from partymimic.g1.g1_constants import G1_JOINT_NAMES
 
-    header = ["Frame", "root_translateX", "root_translateY", "root_translateZ",
-              "root_rotateX", "root_rotateY", "root_rotateZ"] + [j + "_dof" for j in G1_JOINT_NAMES]
+    return ["Frame", "root_translateX", "root_translateY", "root_translateZ",
+            "root_rotateX", "root_rotateY", "root_rotateZ"] + [j + "_dof" for j in G1_JOINT_NAMES]
+
+
+def prepare(args, manifest, clips, goal):
+    header = g1_csv_header()
     root = find_source(args.src)
     motions = args.out / "motions"
     state = args.out / "metadata/preparation.json"

@@ -29,7 +29,7 @@ from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
-from partymimic.motion import MotionLib
+from partymimic.motion import MotionLib, motion_path
 from partymimic.networks import Policy, check_pruned, policy_kwargs
 from partymimic.robot import get_robot
 
@@ -38,7 +38,7 @@ dev = "cuda:0"
 _run_args = json.load(open(os.path.join(args.run_dir, "args.json"))) if os.path.exists(os.path.join(args.run_dir, "args.json")) else {}
 robot = get_robot(args.robot or _run_args.get("robot", "g1"))
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(_run_args.get("motion_dir") or robot.motion_dir, robot, kin, dev,
+motion = MotionLib.from_dir(motion_path(_run_args, robot.motion_dir), robot, kin, dev,
                             labelled=_run_args.get("interface") == "sparse5_velocity")
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies)
 check_pruned(_run_args, nets_only=True, what=args.run_dir)

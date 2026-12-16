@@ -36,6 +36,13 @@ SPARSE5_ERR = 4 * 3 + 4 * 3 + 3
 OBS_ERRS = ("none", "kp")
 
 
+def motion_path(config: dict, default: str) -> str | tuple[str, str]:
+    """Resolve a saved run's motion source, including legacy single-directory runs."""
+    if config.get("general_motion_dir"):
+        return config["general_motion_dir"], config["velocity_motion_dir"]
+    return config.get("motion_dir") or default
+
+
 def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
     """Tracked-body indices of pelvis, head, left / right wrist, left / right ankle. Neither robot has a head link: the
     head is rigid on the torso (G1 torso_link, RP1 waist_yaw_link, whose mesh carries the head)."""
@@ -48,16 +55,28 @@ def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
 
 class MotionLib:
     def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
-                 *, labelled: bool = False):
+                 *, labelled: bool = False, general_count: int | None = None):
         self.device = device
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
+        self.general_count = general_count  # boundary for separately sorted General and Velocity directories
+        if general_count is not None:
+            # Per-clip evaluation uses names as keys. Disambiguate only overlapping stems.
+            common = set(self.names[:general_count]).intersection(self.names[general_count:])
+            for i, name in enumerate(self.names):
+                if name in common:
+                    self.names[i] = f"{dual.MODES[int(i >= general_count)]}/{name}"
         ps, qs, js = [], [], []
         lens, modes, velocities = [], [], []
-        for f in files:
+        for i, f in enumerate(files):
             if labelled:
                 with np.load(f) as d:
                     p, quat, j, src_fps = _npz_arrays(d)
                     mode, velocity = dual.read_control(d, f, len(p))
+                    if general_count is not None:
+                        expected = int(i >= general_count)
+                        if mode != expected:
+                            raise ValueError(f"{f}: --{dual.MODES[expected]}_motion_dir expects "
+                                             f"control_mode={expected}, got {mode}")
                     modes.append(mode)
                     velocities.append(velocity)
             else:
@@ -167,12 +186,18 @@ class MotionLib:
         return torch.cdist(x, c).argmin(1)
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, *, labelled: bool = False) -> MotionLib:
+    def from_dir(path: str | tuple[str, str], robot: RobotSpec, kin: Kinematics, device: str,
+                 *, labelled: bool = False) -> MotionLib:
+        if isinstance(path, tuple):
+            if not labelled:
+                raise ValueError("Separate motion directories require sparse5_velocity")
+            general, velocity = path
+            general_files = _labelled_files(general)
+            velocity_files = _labelled_files(velocity)
+            return MotionLib(general_files + velocity_files, kin, device, load_npz,
+                             labelled=True, general_count=len(general_files))
         if labelled:
-            files = sorted(glob.glob(os.path.join(path, "*.npz")))
-            if not files:
-                raise ValueError(f"{path}: sparse5_velocity needs labelled NPZ clips")
-            return MotionLib(files, kin, device, load_npz, labelled=True)
+            return MotionLib(_labelled_files(path), kin, device, load_npz, labelled=True)
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
             return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
@@ -207,8 +232,14 @@ class MotionLib:
 
     terrain_boxes: torch.Tensor | None = None  # --terrain: (num_clips, terrain.BOXES, terrain.BOX), set_terrain
 
-    def set_terrain(self, motion_dir: str) -> int:
+    def set_terrain(self, motion_dir: str | tuple[str, str]) -> int:
         """Load the clips' terrain (terrain.load) before set_ref_contact; returns the number of terrain clips."""
+        if isinstance(motion_dir, tuple):
+            names = [os.path.basename(name) for name in self.names]
+            general, ng = terrain.load(motion_dir[0], names[:self.general_count], self.device)
+            velocity, nv = terrain.load(motion_dir[1], names[self.general_count:], self.device)
+            self.terrain_boxes = torch.cat((general, velocity))
+            return ng + nv
         self.terrain_boxes, n = terrain.load(motion_dir, self.names, self.device)
         return n
 
@@ -277,6 +308,13 @@ class _LazyBodies:
     def __getitem__(self, f):
         x = self.lib.bodies(f)[self.k]
         return x if self.sel is None else x[..., self.sel, :] if self.k != 1 else x[..., self.sel, :, :]
+
+
+def _labelled_files(path: str) -> list[str]:
+    files = sorted(glob.glob(os.path.join(glob.escape(os.fspath(path)), "*.npz")))
+    if not files:
+        raise ValueError(f"{path}: sparse5_velocity needs labelled NPZ clips")
+    return files
 
 
 def load_npz(path: str):

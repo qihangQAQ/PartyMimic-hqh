@@ -109,10 +109,16 @@ class TrainingPools:
         return start + (torch.rand(n, device=env.device) * span).long(), selected
 
 
+def heading_xy(S):
+    """Robot root linear velocity in the yaw-only frame, in m/s."""
+    _, R, v, *_ = S
+    return mv3(yaw_mat(R).transpose(-1, -2), v)[..., :2]
+
+
 def velocity_errors(S, cmd):
     """Monitoring only. Linear velocity in robot heading coordinates and derivative of heading."""
-    _, R, v, w, *_ = S
-    xy = mv3(yaw_mat(R).transpose(-1, -2), v)[..., :2]
+    _, R, _, w, *_ = S
+    xy = heading_xy(S)
     x, y, z = R[..., :, 0].unbind(-1)
     yaw_rate = w[..., 2] - z * (x * w[..., 0] + y * w[..., 1]) / (x.square() + y.square()).clamp_min(1e-6)
     return (xy - cmd[..., :2]).norm(dim=-1), (yaw_rate - cmd[..., 2]).abs()
