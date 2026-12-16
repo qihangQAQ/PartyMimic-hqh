@@ -138,6 +138,13 @@ class TrainingPanel:
             rows.append(tables)
         else:
             rows.extend((losses, episodes))
+        if "velocity_share" in self.metrics:
+            m = self.metrics
+            for mode in ("general", "velocity"):
+                rows.append(Text(f"{mode} {m[mode + '_share']:.1%}   回合长度 {m[mode + '_ep_len']:.1f}"
+                                 f"   回报 {m[mode + '_ep_ret']:.3f}   终止 {m[mode + '_term_frac']:.1%}"
+                                 f"   身体位置误差 {m[mode + '_body_err_m']:.3f} m"))
+            rows.append(Text(f"速度误差   平面 {m['vel_xy_err']:.3f} m/s   转向 {m['vel_yaw_err']:.3f} rad/s"))
         rows.append(Text(f"指标统计至第 {self.metrics_at:,} 次迭代" if self.metrics_at else "等待首组训练指标", style="dim"))
         return Panel(Group(*rows), title=Text(self.title), border_style="blue")
 

@@ -107,6 +107,37 @@ class ReplayBuffer:
         env = torch.randint(0, self.N, (B,), device=self.device)
         return self.starts_at(age, env, hist)
 
+    def sample_mode_starts(self, motion, env_counts, batch_counts, hist, horizon, allocator=None):
+        """Stratify policy starts by fixed env range. Stored f identifies each step's command."""
+        ages, envs = [], []
+        lo = 0
+        size = self.size_t if self.size_t is not None else self.size
+        for count, batch in zip(env_counts, batch_counts):
+            if not batch:
+                lo += count
+                continue
+            n = (4 if allocator is not None else 2) * batch
+            e = torch.randint(lo, lo + count, (n,), device=self.device)
+            age = self._randint(size, n)
+            # Fallback at the newest transition. Resets start at least H frames before
+            # the end, so walking back by at most H-1 steps stays in this episode.
+            age[0] = size - 1
+            f = self.data["f"][self._row(age), e]
+            excess = (f + horizon - motion.clip_end[motion.clip_id[f]]).clamp_min(0)
+            valid = excess == 0
+            if allocator is not None:
+                gum = -torch.log(-torch.log(torch.rand(n, device=self.device).clamp(1e-20, 1 - 1e-7)))
+                score = allocator.start_weight(f).log() + gum
+                order = torch.topk(torch.where(valid, score, -1e9), batch).indices
+            else:
+                order = torch.argsort((~valid).to(torch.uint8), stable=True)
+            idx = order[torch.arange(batch, device=self.device) % valid.sum().clamp_min(1)]
+            idx = torch.where(valid[idx], idx, 0)
+            ages.append(age[idx] - excess[idx])
+            envs.append(e[idx])
+            lo += count
+        return self.starts_at(torch.cat(ages), torch.cat(envs), hist)
+
     def starts_at(self, age: torch.Tensor, env: torch.Tensor, hist: int):
         """Start points at the transitions (age, env) (age 0 = oldest) plus their observation history (oldest first)."""
         row = self._row(age)

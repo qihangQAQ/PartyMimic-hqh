@@ -32,6 +32,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from partymimic import dual
 import partymimic.grip as grip
 import partymimic.networks as networks
 from partymimic.kinematics import Kinematics
@@ -42,7 +43,7 @@ from partymimic.robot import get_robot
 from partymimic.rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, quat_to_rotvec, so3_log, yaw_mat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from deploy_yaml import build_blink, build_blink_robot, build_sparse5  # noqa: E402
+from deploy_yaml import build_blink, build_blink_robot, build_sparse5, configure_velocity  # noqa: E402
 
 SPEC = None  # the checkpoint's robot (load)
 P = 93  # proprio entries per step before the 6D relative orientation: 3 J + 6
@@ -154,6 +155,40 @@ class DeploySparse5(nn.Module):
         return a, self.pi.estimate(o).reshape(-1)
 
 
+class DeployDual(DeploySparse5):
+    """Select exactly one command via a single integer. The policy receives the two explicit masks."""
+
+    def forward(self, proprio, root_quat_hist, ref_kp, velocity_command, control_mode):
+        obs = self.obs(proprio, root_quat_hist, ref_kp)
+        cmd = dual.command(velocity_command.view(1, 3), control_mode.view(1))
+        return self.pi(obs, torch.cat((self.goal(ref_kp), cmd), -1)).reshape(self.J)
+
+
+class DeployVelocity(nn.Module):
+    """Small deployment graph with no reference inputs, motion encoder, or kp2q."""
+
+    def __init__(self, pi):
+        super().__init__()
+        self.pi = pi
+
+    def forward(self, proprio, velocity_command):
+        return self.pi.velocity_action(proprio.view(1, self.pi.hist, -1), velocity_command.view(1, 3))[0]
+
+
+def export_velocity(pi, out):
+    import yaml
+
+    dep = DeployVelocity(pi).eval()
+    inputs = (torch.zeros(pi.hist * P), torch.tensor([0.5, 0.0, 0.0]))
+    names = ["proprio", "velocity_command"]
+    torch.onnx.export(dep, inputs, str(out), input_names=names, output_names=["action"], opset_version=17, dynamo=False)
+    cfg = configure_velocity(build_blink_robot(out.name, 0, SPEC), pi.hist, standalone=True)
+    out.with_suffix(".yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    np.savez(out.with_suffix(".check.npz"), **{n: x.numpy() for n, x in zip(names, inputs)},
+             action=dep(*inputs).detach().numpy())
+    print(json.dumps({"onnx": str(out), "interface": "velocity", "inputs": names}))
+
+
 def load(ckpt: str) -> tuple[Policy, dict]:
     global SPEC, P
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -169,6 +204,8 @@ def load(ckpt: str) -> tuple[Policy, dict]:
     interface = a.get("interface", "joint")
     from partymimic.motion import SPARSE5_FRAME
 
+    if interface == dual.INTERFACE:
+        return networks.load_tracking_policy(ck, SPEC, None, None, "cpu"), a
     goal_dim = K * SPARSE5_FRAME if interface == "sparse5" else K * (15 + 2 * J)
     pi = Policy(obs_dim(J, interface, a.get("obs_err", "none")), goal_dim, J, hist=a["hist"], enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
                 dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a, SPEC))
@@ -186,7 +223,8 @@ def kp_window(motion: MotionLib, f: int, W: int) -> torch.Tensor:
 def export_sparse5(pi: Policy, args: dict, motion: MotionLib, kin: Kinematics, out: Path) -> None:
     J, K, H = len(SPEC.joint_names), args["goal_frames"], args["hist"]
     q0 = SPEC.default_joint_pos_list()
-    dep = DeploySparse5(pi, H, K, J, kin, motion.kp, q0).eval()
+    wrapper = DeployDual if pi.velocity else DeploySparse5
+    dep = wrapper(pi, H, K, J, kin, motion.kp, q0).eval()
     mdp = MDP(kin, motion, torch.tensor(q0), 0)
     g = torch.Generator().manual_seed(0)
     with torch.no_grad():
@@ -210,11 +248,23 @@ def export_sparse5(pi: Policy, args: dict, motion: MotionLib, kin: Kinematics, o
                 hold = (torch.rand(H, generator=g) < 0.5).float()
                 o += (hold.view(H, 1),)
             obs_ref = torch.cat(o + (e_ref.expand(H, -1),), -1).unsqueeze(0)
-            a_dep = dep(prop, rq, rk, hold)
-            a_dep = a_dep[0] if grip.enabled else a_dep
-            pol_err = max(pol_err, (a_dep - pi(obs_ref, motion.goal(torch.tensor([f]), K))[0]).abs().max().item())
+            goal = motion.goal(torch.tensor([f]), K)
+            if pi.velocity:
+                vel, mode = torch.randn(3, generator=g), torch.tensor([i % 2])
+                a_dep = dep(prop, rq, rk, vel, mode)
+                goal = torch.cat((goal, dual.command(vel[None], mode)), -1)
+                if i % 2:
+                    standalone = pi.velocity_action(prop.view(1, H, P), vel[None])[0]
+                    pol_err = max(pol_err, (a_dep - standalone).abs().max().item())
+            else:
+                a_dep = dep(prop, rq, rk, hold)
+                a_dep = a_dep[0] if grip.enabled else a_dep
+            pol_err = max(pol_err, (a_dep - pi(obs_ref, goal)[0]).abs().max().item())
     inputs = (prop, rq, rk) + ((hold,) if grip.hold_dim() else ())
     names = ["proprio", "root_quat_hist", "ref_kp"] + (["hold"] if grip.hold_dim() else [])
+    if pi.velocity:
+        inputs += (vel, mode)
+        names += ["velocity_command", "control_mode"]
     outs = ["action"] + (["load_est"] if grip.enabled else [])
     torch.onnx.export(dep, inputs, str(out), input_names=names, output_names=outs, opset_version=17, dynamo=False)
     res = dep(*inputs)
@@ -222,6 +272,8 @@ def export_sparse5(pi: Policy, args: dict, motion: MotionLib, kin: Kinematics, o
              **{n: x.detach().numpy() for n, x in zip(outs, res if grip.enabled else (res,))})
     kp_names = [SPEC.tracked_bodies[i] for i in motion.kp]
     cfg = build_sparse5(out.name, dep.W, SPEC, kp_names, list(range(1, K + 1)), obs_err_dim("sparse5"))
+    if pi.velocity:
+        configure_velocity(cfg, H)
     if grip.hold_dim():
         cfg["observation"]["hold"] = {"hold": {"_target_": "supermimic.hold_history", "history_steps": H}}
         cfg["interface"]["hold"] = (f"[{H}] hold flag of each history step (oldest first): 1 while the hands squeeze-hold "
@@ -229,7 +281,7 @@ def export_sparse5(pi: Policy, args: dict, motion: MotionLib, kin: Kinematics, o
     if grip.enabled:
         cfg["interface"]["load_est"] = "[3] estimated friction load / 50 N, squeeze / 50 N, object slip speed (m/s)"
     out.with_suffix(".yaml").write_text(__import__("yaml").safe_dump(cfg, sort_keys=False))
-    print(json.dumps({"onnx": str(out), "robot": SPEC.name, "interface": "sparse5", "future": K, "window": dep.W,
+    print(json.dumps({"onnx": str(out), "robot": SPEC.name, "interface": args["interface"], "future": K, "window": dep.W,
                       "history": H, "keypoints": kp_names, "geometry_max_err": geo, "kp_err_max_err": err_max,
                       "policy_vs_training_max_err": pol_err, "inputs": names}))
 
@@ -264,11 +316,17 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
     ap.add_argument("out")
+    ap.add_argument("--velocity-only", action="store_true", help="export only proprio + vx, vy, wz, without motion data")
     a = ap.parse_args()
     networks.AMP_DTYPE = None
     pi, args = load(a.ckpt)
     J, K, H = len(SPEC.joint_names), args["goal_frames"], args["hist"]
-    sparse5 = args.get("interface", "joint") == "sparse5"
+    if a.velocity_only:
+        if not pi.velocity:
+            ap.error("--velocity-only requires sparse5_velocity")
+        export_velocity(pi, Path(a.out))
+        return
+    sparse5 = pi.velocity or args.get("interface", "joint") == "sparse5"
     err = args.get("obs_err", "none")
 
     kin = Kinematics(SPEC, "cpu")
@@ -285,6 +343,8 @@ def main() -> None:
     if sparse5:
         motion.set_interface("sparse5", SPEC.tracked_bodies)
         export_sparse5(pi, args, motion, kin, Path(a.out))
+        if pi.velocity:
+            export_velocity(pi, Path(a.out).with_suffix(".velocity.onnx"))
         return
     motion.set_interface("joint", SPEC.tracked_bodies, err)
     q0 = SPEC.default_joint_pos_list()

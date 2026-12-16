@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from . import terrain
+from . import dual, terrain
 from .mdp import inv_dim, invariant_features
 from .rotations import mm3, mv3, so3_exp, yaw_mat
 
@@ -316,9 +316,11 @@ class Policy(nn.Module):
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  ref_enc: str = "mlp", goal_frames: int = 10, xattn_dim: int = 128, xattn_heads: int = 4,
-                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0, grip_est: int = 0):  # fmt: skip
+                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0, grip_est: int = 0, velocity: bool = False):  # fmt: skip
         super().__init__()
         self.hist, self.obs_err = hist, obs_err
+        self.velocity = velocity
+        self.ref_dim = goal_dim - (dual.COMMAND_DIM if velocity else 0)
         base = obs_dim - obs_err
         self.est = mlp(base * hist, [512, 256], grip_est) if grip_est else None
         self.ref_off = None
@@ -329,25 +331,69 @@ class Policy(nn.Module):
         self.xattn = ref_enc == "xattn"
         if self.xattn:
             z_dim = xattn_dim
-            self.enc = XAttnEncoder(base, goal_dim // goal_frames, goal_frames, hist, xattn_dim, xattn_heads)
+            self.enc = XAttnEncoder(base, self.ref_dim // goal_frames, goal_frames, hist, xattn_dim, xattn_heads)
         else:
-            self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
-        self.dec = mlp(z_dim + base * hist + obs_err + grip_est, list(dec_hidden), act_dim)
+            self.enc = mlp(self.ref_dim, list(enc_hidden), z_dim)
+        self.z_dim = z_dim
+        cmd_dim = z_dim + (dual.COMMAND_DIM if velocity else 0)
+        self.dec = mlp(cmd_dim + base * hist + obs_err + grip_est, list(dec_hidden), act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
-        self.obs_norm = RunningNorm(obs_dim)
-        self.goal_norm = RunningNorm(goal_dim)
+        if self.velocity:
+            # Only general samples contribute to normalization of reference-dependent features.
+            self.obs_norm = RunningNorm(base - 6)
+            self.ref_norm = RunningNorm(6 + obs_err)
+        else:
+            self.obs_norm = RunningNorm(obs_dim)
+        self.goal_norm = RunningNorm(self.ref_dim)
         self.kp2q = None
         if kp_skip is not None:
-            self.kp2q = FrozenMLP(goal_dim, list(kp_skip[1]), act_dim)
+            self.kp2q = FrozenMLP(self.ref_dim, list(kp_skip[1]), act_dim)
             self.register_buffer("kp_alpha", torch.tensor(kp_skip[0], dtype=torch.float32))
         self.aux = nn.Linear(z_dim, kp_aux) if kp_aux else None
+
+    def update_norms(self, obs, goal, n_general):
+        """Collection has fixed env ranges, with all general envs at the front."""
+        if not self.velocity:
+            self.obs_norm.update(obs)
+            self.goal_norm.update(goal)
+            return
+        p = self.obs_norm.mean.numel()
+        self.obs_norm.update(obs[..., :p])
+        if n_general:
+            self.ref_norm.update(obs[:n_general, p:])
+            self.goal_norm.update(goal[:n_general, :self.ref_dim])
+
+    def _obs(self, history, goal):
+        if not self.velocity:
+            return self.obs_norm(history)
+        p = self.obs_norm.mean.numel()
+        ref = self.ref_norm(history[..., p:])
+        # Apply after noise and normalization, across the entire history, including root orientation.
+        ref = torch.where(goal[:, None, -2:-1].bool(), ref, 0.0)
+        return torch.cat((self.obs_norm(history[..., :p]), ref), -1)
+
+    def _normalized_goal(self, goal):
+        if not self.velocity:
+            return self.goal_norm(goal)
+        return torch.where(goal[..., -2:-1].bool(), self.goal_norm(goal[..., :self.ref_dim]), 0.0)
+
+    def velocity_action(self, proprio, velocity):
+        """Reference-free deployment. Inputs [B, history, 93] and [B, 3], including valid zero commands."""
+        if not self.velocity:
+            raise ValueError("velocity_action requires sparse5_velocity")
+        o = self.obs_norm(proprio)
+        b = o.shape[0]
+        hist = torch.cat((o, o.new_zeros(b, self.hist, 6)), -1).flatten(1)
+        x = torch.cat((o.new_zeros(b, self.z_dim), velocity, o.new_zeros(b, 1), o.new_ones(b, 1),
+                       hist, o.new_zeros(b, self.obs_err)), -1)
+        return run_mlp(self.dec, x)
 
     def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
-        o_n = self.obs_norm(obs_hist)
+        o_n = self._obs(obs_hist, goal)
         o = o_n.flatten(-2)
         if self.obs_err:
             o = torch.cat((o_n[..., : -self.obs_err].flatten(-2), o_n[..., -1, -self.obs_err :]), -1)
@@ -355,15 +401,21 @@ class Policy(nn.Module):
         if self.est is not None:
             o = torch.cat((o, run_mlp(self.est, o_n.flatten(-2)).detach()), -1)
         if self.xattn:
-            z = run_mlp(lambda x: self.enc(x, self.goal_norm(goal)), o_n)
+            z = run_mlp(lambda x: self.enc(x, self._normalized_goal(goal)), o_n)
         elif z is None:
             z = self.encode(goal)
+        if self.velocity:
+            kp = goal[..., -2:-1].bool()
+            v = torch.where(kp, 0.0, goal[..., -5:-2])
+            z = torch.cat((torch.where(kp, z, 0.0), v, goal[..., -2:]), -1)
         a = run_mlp(self.dec, torch.cat((z, o), -1))
         if self.ref_off is not None:
             q_ref = goal[..., self.ref_off : self.ref_off + a.shape[-1]]
             a = a + (q_ref - self.ref_q0) / self.ref_alpha
         if self.kp2q is not None:
-            a = a + self.kp2q(goal) / self.kp_alpha
+            ref = torch.where(kp, goal[..., :self.ref_dim], 0.0) if self.velocity else goal
+            skip = self.kp2q(ref) / self.kp_alpha
+            a = a + (torch.where(kp, skip, 0.0) if self.velocity else skip)
         return a
 
     def estimate(self, obs_hist: torch.Tensor) -> torch.Tensor:
@@ -377,14 +429,14 @@ class Policy(nn.Module):
         """The reference latent the decoder gets (``encode(goal)``, or the cross-attention output on obs_hist)."""
         if not self.xattn:
             return self.encode(goal)
-        o_n = self.obs_norm(obs_hist)
+        o_n = self._obs(obs_hist, goal)
         if self.obs_err:
             o_n = o_n[..., : -self.obs_err]
-        return run_mlp(lambda x: self.enc(x, self.goal_norm(goal)), o_n)
+        return run_mlp(lambda x: self.enc(x, self._normalized_goal(goal)), o_n)
 
     def encode(self, goal: torch.Tensor) -> torch.Tensor:
         """Motion latent z from the goal features (reference only, independent of the robot state)."""
-        return torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
+        return torch.tanh(run_mlp(self.enc, self._normalized_goal(goal)))
 
 
 # Switches of the development code that this release does not have, with their "off" value. Run arguments (args.json,
@@ -424,7 +476,7 @@ def check_pruned(a_: dict, nets_only: bool = False, what: str = "this run") -> N
 def policy_kwargs(a_: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``a_``."""
     check_pruned(a_, nets_only=True)
-    kw = {"ref_skip": policy_ref_skip(a_, robot)}
+    kw = {"ref_skip": policy_ref_skip(a_, robot), "velocity": a_.get("interface") == dual.INTERFACE}
     if a_.get("ref_enc", "mlp") != "mlp":
         kw.update(ref_enc=a_["ref_enc"], goal_frames=a_["goal_frames"], xattn_dim=a_.get("xattn_dim", 128),
                   xattn_heads=a_.get("xattn_heads", 4))
@@ -447,7 +499,15 @@ def load_tracking_policy(ck: dict, robot, mdp, motion, device) -> Policy:
     """Restore the policy for evaluation or live playback."""
     args = ck["args"]
     widths = lambda key: tuple(int(x) for x in args.get(key, "2048,1024,512,256").split(","))
-    pi = Policy(mdp.obs_dim, motion.goal_dim(args["goal_frames"]), robot.num_joints, hist=args["hist"],
+    if motion is None and args.get("interface") == dual.INTERFACE:
+        from .mdp import obs_dim
+        from .motion import SPARSE5_FRAME
+
+        n_obs = obs_dim(robot.num_joints, dual.INTERFACE)
+        goal_dim = args["goal_frames"] * SPARSE5_FRAME + dual.COMMAND_DIM
+    else:
+        n_obs, goal_dim = mdp.obs_dim, motion.goal_dim(args["goal_frames"])
+    pi = Policy(n_obs, goal_dim, robot.num_joints, hist=args["hist"],
                 enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"), **policy_kwargs(args, robot))
     pi.load_state_dict(ck["pi"])
     return pi.to(device).eval()

@@ -23,7 +23,7 @@ def state_dim(J: int) -> int:
 
 def obs_err_dim(interface: str = "joint", obs_err: str = "none") -> int:
     """Size of the decoder-only block at the end of the observation (--interface sparse5 / --obs_err kp: MDP.kp_err)."""
-    return SPARSE5_ERR if interface == "sparse5" or obs_err == "kp" else 0
+    return SPARSE5_ERR if interface in ("sparse5", "sparse5_velocity") or obs_err == "kp" else 0
 
 
 def obs_dim(J: int, interface: str = "joint", obs_err: str = "none") -> int:
@@ -148,7 +148,7 @@ class MDP:
         o = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
         if grip.hold_dim():  # the hold flag (the interface's grasp command)
             o += (xi[..., grip.XI_ON : grip.XI_ON + 1],)
-        if self.interface == "sparse5" or self.obs_err == "kp":
+        if self.interface in ("sparse5", "sparse5_velocity") or self.obs_err == "kp":
             o += (self.kp_err(R, q - dq0, f),)
         return torch.cat(o, -1)
 

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import glob
 import os
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import torch
 
-from . import terrain
-from .kinematics import Kinematics
-from .robot import MotionArrays, RobotSpec
+from . import dual, terrain
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
+
+if TYPE_CHECKING:
+    from .kinematics import Kinematics
+    from .robot import MotionArrays, RobotSpec
 
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
@@ -25,7 +27,7 @@ GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (fi
 # frame (GOAL_Q_OFFSET layout). "sparse5": poses of five keypoints per goal frame in the reference's own current pelvis
 # heading frame, pelvis position + 6D (9), head 6D (6), then left wrist, right wrist, left ankle, right ankle position
 # + 6D (9 each); no joint or velocity channel.
-INTERFACES = ("joint", "sparse5")
+INTERFACES = ("joint", "sparse5", dual.INTERFACE)
 SPARSE5_FRAME = 9 + 6 + 4 * 9
 # sparse5 observation block (mdp.MDP.kp_err): wrist / ankle position (4 x 3) and orientation (4 x 3, so3_log) errors and
 # the head orientation error (3) of the robot against reference frame f, both relative to their own pelvis heading frame
@@ -45,18 +47,26 @@ def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
 
 
 class MotionLib:
-    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
+    def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays],
+                 *, labelled: bool = False):
         self.device = device
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
         ps, qs, js = [], [], []
-        lens = []
+        lens, modes, velocities = [], [], []
         for f in files:
-            p, quat, j, src_fps = load_motion(f)
+            if labelled:
+                with np.load(f) as d:
+                    p, quat, j, src_fps = _npz_arrays(d)
+                    mode, velocity = dual.read_control(d, f, len(p))
+                    modes.append(mode)
+                    velocities.append(velocity)
+            else:
+                p, quat, j, src_fps = load_motion(f)
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
             # resample to 50 Hz
             T_src = p.shape[0]
             dur = (T_src - 1) / src_fps
-            n = int(np.floor(dur / CONTROL_DT)) + 1
+            n = T_src if labelled else int(np.floor(dur / CONTROL_DT)) + 1
             t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * src_fps
             i0 = torch.clamp(t.floor().long(), max=T_src - 2)
             a = (t - i0.float()).clamp(0, 1)
@@ -69,6 +79,16 @@ class MotionLib:
         self.clip_start = torch.cumsum(torch.cat((torch.zeros(1, dtype=torch.long), torch.tensor(lens[:-1], dtype=torch.long))), 0).to(device)  # dtype: one clip gives an empty (float) tensor
         self.clip_end = self.clip_start + self.clip_len - 1  # last valid frame (inclusive)
         self.num_frames = int(sum(lens))
+        if labelled:
+            self.control_mode = torch.tensor(modes, device=device)
+            commands = np.zeros((self.num_frames, 3), dtype=np.float32)
+            start = 0
+            for n, v in zip(lens, velocities):
+                if v is not None:
+                    commands[start:start + n] = v
+                start += n
+            self.velocity_command = torch.from_numpy(commands).to(device)
+            del commands, velocities
         self.clip_id = torch.cat([torch.full((n,), i, dtype=torch.long) for i, n in enumerate(lens)]).to(device)
 
         root_p, root_R, root_v, root_w, jq, jqd = [], [], [], [], [], []
@@ -147,7 +167,12 @@ class MotionLib:
         return torch.cdist(x, c).argmin(1)
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, *, labelled: bool = False) -> MotionLib:
+        if labelled:
+            files = sorted(glob.glob(os.path.join(path, "*.npz")))
+            if not files:
+                raise ValueError(f"{path}: sparse5_velocity needs labelled NPZ clips")
+            return MotionLib(files, kin, device, load_npz, labelled=True)
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
             return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
@@ -195,7 +220,9 @@ class MotionLib:
         assert interface in INTERFACES, interface
         assert obs_err in OBS_ERRS and (obs_err == "none" or interface == "joint"), (interface, obs_err)
         self.interface, self.obs_err = interface, obs_err
-        if interface == "sparse5" or obs_err == "kp":
+        if interface == dual.INTERFACE and not hasattr(self, "control_mode"):
+            raise ValueError("sparse5_velocity requires MotionLib(..., labelled=True)")
+        if interface in ("sparse5", dual.INTERFACE) or obs_err == "kp":
             self.kp = sparse5_bodies(tuple(tracked))
             if self.lazy_fk:
                 self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
@@ -203,8 +230,8 @@ class MotionLib:
                 self.kp_p, self.kp_R = self.body_p[:, self.kp].contiguous(), self.body_R[:, self.kp].contiguous()
 
     def goal_dim(self, K: int) -> int:
-        if self.interface == "sparse5":
-            return K * SPARSE5_FRAME
+        if self.interface in ("sparse5", dual.INTERFACE):
+            return K * SPARSE5_FRAME + (dual.COMMAND_DIM if self.interface == dual.INTERFACE else 0)
         return K * (3 + 6 + 3 + 3 + 2 * self.q.shape[-1])
 
     def future_frames(self, f: torch.Tensor, K: int) -> torch.Tensor:
@@ -218,12 +245,17 @@ class MotionLib:
         fut = self.future_frames(f, K)  # (B,K)
         H = yaw_mat(self.root_R[f])  # (B,3,3)
         Ht = H.transpose(-1, -2).unsqueeze(1)
-        if self.interface == "sparse5":
+        if self.interface in ("sparse5", dual.INTERFACE):
             Hk = Ht.unsqueeze(2)
             p = mv3(Hk, self.kp_p[fut] - self.root_p[f][:, None, None])  # (B,K,6,3)
             r = mat_to_6d(mm3(Hk, self.kp_R[fut]))  # (B,K,6,6)
             feats = torch.cat((p[:, :, 0], r[:, :, 0], r[:, :, 1], torch.cat((p[:, :, 2:], r[:, :, 2:]), -1).flatten(-2)), -1)
-            return feats.reshape(f.shape[0], -1)
+            ref = feats.reshape(f.shape[0], -1)
+            if self.interface == dual.INTERFACE:
+                # Critic uses the complete goal. Policy masks its own copy at the network boundary.
+                cmd = dual.command(self.velocity_command[f], self.control_mode[self.clip_id[f]])
+                return torch.cat((ref, cmd), -1)
+            return ref
         dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
         feats = torch.cat(
@@ -248,7 +280,11 @@ class _LazyBodies:
 
 
 def load_npz(path: str):
-    d = np.load(path)
+    with np.load(path) as d:
+        return _npz_arrays(d)
+
+
+def _npz_arrays(d):
     return d["body_pos_w"][:, 0], d["body_quat_w"][:, 0], d["joint_pos"], float(d["fps"].reshape(-1)[0])
 
 

@@ -52,7 +52,8 @@ t0 = time.time()
 pi = None
 ret_sum, n_clips, failed = 0.0, 0, {}
 for g0 in range(0, len(files), args.group):
-    motion = MotionLib(files[g0 : g0 + args.group], kin, dev, load_npz)
+    motion = MotionLib(files[g0 : g0 + args.group], kin, dev, load_npz,
+                       labelled=a_.get("interface") == "sparse5_velocity")
     motion.set_interface(a_.get("interface", "joint"), robot.tracked_bodies, a_.get("obs_err") or "none")
     if terrain.enabled:
         motion.set_terrain(args.motion_dir)

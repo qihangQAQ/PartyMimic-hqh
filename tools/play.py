@@ -10,14 +10,14 @@ import torch
 from mjlab.scene import Scene
 
 import partymimic.networks as networks
-from partymimic import grip, terrain
+from partymimic import dual, grip, terrain
 from partymimic.dr import XiLayout
-from partymimic.env import TrackingSim, make_scene_cfg, make_sim
+from partymimic.env import DECIMATION, TrackingSim, make_scene_cfg, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP
 from partymimic.motion import CONTROL_DT, MotionLib, load_npz, sparse5_bodies
 from partymimic.robot import get_robot
-from partymimic.rotations import mat_to_quat
+from partymimic.rotations import mat_to_quat, quat_to_mat
 
 
 def add_keypoints(scene, robot):
@@ -52,6 +52,43 @@ def show_frame(viewer, model, data, ghost, options, perturb, reference_qpos, env
 
 
 @torch.no_grad()
+def play_velocity(checkpoint: Path, velocity):
+    """Native G1 MuJoCo playback from the standing keyframe, without any motion file."""
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if ck["args"].get("interface") != dual.INTERFACE:
+        raise SystemExit("--velocity requires a sparse5_velocity checkpoint")
+    robot = get_robot("g1mj")
+    pi = networks.load_tracking_policy(ck, robot, None, None, "cpu")
+    model = Scene(make_scene_cfg(robot, 1), device="cpu").compile()
+    make_sim(robot).mujoco.apply(model)
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, 0)
+    mujoco.mj_forward(model, data)
+    # Actuators are grouped by motor type. The policy uses simulation joint order.
+    actuator_joints = model.jnt_qposadr[model.actuator_trnid[:, 0]] - 7
+    q0 = torch.tensor(robot.default_joint_pos_list(), dtype=torch.float32)
+    alpha = torch.tensor(robot.action_scale_list(), dtype=torch.float32)
+    cmd = torch.tensor([velocity], dtype=torch.float32)
+    prev, hist = torch.zeros_like(q0), None
+    with mujoco.viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) as viewer:
+        with viewer.lock():
+            viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            viewer.cam.trackbodyid = model.body("robot/pelvis").id
+            viewer.cam.distance = 3.2
+        viewer.set_texts((None, None, f"vx, vy, wz = {velocity}", None))
+        while viewer.is_running():
+            start = time.monotonic()
+            q, v = torch.from_numpy(data.qpos).float(), torch.from_numpy(data.qvel).float()
+            obs = torch.cat((q[7:] - q0, v[6:], v[3:6], -quat_to_mat(q[3:7])[2], prev))
+            hist = obs.repeat(pi.hist, 1) if hist is None else torch.cat((hist[1:], obs[None]))
+            prev = pi.velocity_action(hist[None], cmd)[0]
+            data.ctrl[:] = (q0 + alpha * prev).numpy()[actuator_joints]
+            mujoco.mj_step(model, data, nstep=DECIMATION)
+            viewer.sync()
+            time.sleep(max(0.0, CONTROL_DT - (time.monotonic() - start)))
+
+
+@torch.no_grad()
 def play(checkpoint: Path, clip: Path, loop: bool, keypoints: bool = False):
     dev = "cuda:0"
     print(f"Loading {checkpoint.name} and {clip.name}...", flush=True)
@@ -65,7 +102,7 @@ def play(checkpoint: Path, clip: Path, loop: bool, keypoints: bool = False):
     if not clip.match(robot.motion_glob) and clip.suffix != ".npz":
         raise SystemExit(f"Expected {robot.motion_glob} or a retargeted .npz clip for {robot.name}")
     kin = Kinematics(robot, dev)
-    motion = MotionLib([str(clip)], kin, dev, loader)
+    motion = MotionLib([str(clip)], kin, dev, loader, labelled=args.get("interface") == dual.INTERFACE)
     motion.set_interface(args.get("interface", "joint"), robot.tracked_bodies, args.get("obs_err", "none"))
     if terrain.enabled:
         motion.set_terrain(str(clip.parent))
@@ -133,8 +170,14 @@ def play(checkpoint: Path, clip: Path, loop: bool, keypoints: bool = False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, help="Training checkpoint (.pt)")
-    parser.add_argument("--motion", required=True, type=Path, help="One clip retargeted to the checkpoint's robot")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--velocity", nargs=3, type=float, metavar=("VX", "VY", "WZ"),
+                        help="Drive G1 without a motion file (m/s, m/s, rad/s)")
+    source.add_argument("--motion", type=Path, help="One clip retargeted to the checkpoint's robot")
     parser.add_argument("--loop", action="store_true", help="Restart the clip when tracking ends")
     parser.add_argument("--keypoints", action="store_true", help="Mark the head, wrists and ankles on both robots")
     cli = parser.parse_args()
-    play(cli.checkpoint, cli.motion, cli.loop, cli.keypoints)
+    if cli.velocity is not None:
+        play_velocity(cli.checkpoint, cli.velocity)
+    else:
+        play(cli.checkpoint, cli.motion, cli.loop, cli.keypoints)

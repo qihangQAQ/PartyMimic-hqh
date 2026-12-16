@@ -120,3 +120,22 @@ def build_sparse5(model_file: str, window: int, spec, kp_names: list[str], offse
         "action": "joint target = default + action_scale * action (no reference-action skip)",
     }  # fmt: skip
     return cfg
+
+
+def configure_velocity(cfg, history, *, standalone=False):
+    """Declare externally supplied command inputs alongside the existing observation groups."""
+    obs = cfg["observation"]
+    obs["proprio"]["proprio"]["history_steps"] = history
+    inputs = {"velocity_command": "float32[3] vx, vy (m/s in pelvis heading frame), wz (rad/s)"}
+    if standalone:
+        cfg.pop("motion")
+        cfg["observation"] = {"proprio": obs["proprio"]}
+        cfg["interface"] = {"name": "velocity", "action": "joint target = default + action_scale * action"}
+    else:
+        obs["root_quat_hist"]["root_quat_hist"]["history_steps"] = history
+        inputs["control_mode"] = "int64[1] 0 = sparse5, 1 = velocity"
+        cfg["interface"].update(name="sparse5_velocity",
+                                action="joint target = default + action_scale * action, kp2q active in sparse5 only",
+                                velocity_mode="Use zero positions and identity quaternions for unused references")
+    cfg["interface"]["external_inputs"] = inputs
+    return cfg

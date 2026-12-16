@@ -95,7 +95,7 @@ def obs_noise(cfg: SensingCfg, J: int, interface: str = "joint", obs_err: str = 
 
     if grip.hold_dim():  # the hold flag: a command, no noise
         parts.append(torch.zeros(1))
-    if interface == "sparse5" or obs_err == "kp":  # mdp.MDP.kp_err: 4 positions, 4 + 1 orientations
+    if interface in ("sparse5", "sparse5_velocity") or obs_err == "kp":  # mdp.MDP.kp_err: 4 positions, 4 + 1 orientations
         parts += [torch.full((12,), cfg.noise_kp_pos), torch.full((15,), cfg.noise_kp_ori)]
     return torch.cat(parts)
 
@@ -235,7 +235,7 @@ class ObsPipeline:
         g_b = -R_att[..., 2, :]
         rel = mat_to_6d(R_att.transpose(-1, -2) @ self.mdp.motion.root_R[f])
         o = (q - self.mdp.default_q - dq0, qd_obs, ang_vel, g_b, a_prev, rel)
-        if self.mdp.interface == "sparse5" or self.mdp.obs_err == "kp":
+        if self.mdp.interface in ("sparse5", "sparse5_velocity") or self.mdp.obs_err == "kp":
             o += (self.mdp.kp_err(R_att, q - dq0, f),)
         return torch.cat(o, -1)
 

@@ -21,7 +21,7 @@ import sys
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1", help="robot package under partymimic/ (g1)")
+parser.add_argument("--robot", type=str, default=None, help="robot package (default: run configuration)")
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
@@ -49,6 +49,7 @@ from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.robot import RobotSpec, get_robot
+from partymimic import dual
 import partymimic.grip as grip
 import partymimic.terrain as terrain
 
@@ -79,19 +80,23 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
-robot = get_robot(args.robot)
+_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
+_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+if not _run_args and args.ckpt:
+    _run_args = torch.load(args.ckpt, map_location="meta", weights_only=True)["args"]
+is_dual = _run_args.get("interface") == dual.INTERFACE
+robot = get_robot(args.robot or ("g1mj" if is_dual else "g1"))
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+motion_dir = args.motion_dir or (_run_args.get("motion_dir") if is_dual else None) or robot.motion_dir
+motion = MotionLib.from_dir(motion_dir, robot, kin, dev, labelled=is_dual)
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 terrain.enabled = bool(_run_args.get("terrain"))
 grip.enabled = bool(_run_args.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
 if terrain.enabled:
-    print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
+    print(f"terrain: {motion.set_terrain(motion_dir)} of {len(motion.names)} clips", flush=True)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 N = C * args.repeats
@@ -113,12 +118,15 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     ret = torch.zeros(N, device=dev)
     steps = torch.zeros(N, device=dev)
     hist = None
+    if is_dual:
+        errors = torch.zeros(N, 2, device=dev)
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     while not bool(env.done_eval.all()):
         S = env.state()
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        a = pi(hist, motion.goal(env.f, K))
+        goal = motion.goal(env.f, K)
+        a = pi(hist, goal)
         alive = ~env.done_eval.clone()
         if record:
             from partymimic.rotations import mat_to_quat
@@ -126,6 +134,9 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
+        if is_dual:
+            xy, yaw = dual.velocity_errors(env.state(), goal[:, -5:-2])
+            errors += torch.where(alive[:, None], torch.stack((xy, yaw), -1), 0.0)
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
@@ -145,6 +156,15 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip_progress": dict(zip(motion.names, (steps / (clip_len - 1).float()).clamp(max=1).view(args.repeats, C)
                                       .mean(0).round(decimals=3).tolist())),
     }
+    if is_dual:
+        for mode, name in enumerate(dual.MODES):
+            select = motion.control_mode[clip_of] == mode
+            if select.any():
+                res[name] = {"norm_return": norm[select].mean().item(),
+                             "fail_rate": env.failed_eval[select].float().mean().item()}
+                if mode:
+                    xy, yaw = (errors[select].sum(0) / steps[select].sum().clamp_min(1)).tolist()
+                    res[name].update(vel_xy_err=xy, vel_yaw_err=yaw)
     if record:
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),

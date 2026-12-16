@@ -19,6 +19,7 @@ from mjlab.terrains import TerrainEntityCfg
 
 from . import grip, terrain
 from .dr import DomainRandomizer, XiLayout
+from .dual import TrainingPools
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec
@@ -108,7 +109,7 @@ class TrackingSim:
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
-                 div_tau: float = 0.5):  # fmt: skip
+                 div_tau: float = 0.5, pools: TrainingPools | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -122,6 +123,7 @@ class TrackingSim:
         self.J = robot.num_joints
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
+        self.pools = pools
         self.eval_mode = eval_mode
         self.randomize = (not eval_mode) if randomize is None else randomize
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
@@ -216,10 +218,12 @@ class TrackingSim:
         return (p, R, root_v[:, :3].clone(), w, d.joint_pos.clone(), d.joint_vel.clone())
 
     # ------------------------------------------------------------------ reset
-    def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def sample_frames(self, n: int, gate: torch.Tensor | None = None, env_ids=None) -> tuple[torch.Tensor, torch.Tensor]:
         """``gate`` (reset_masked): a 0-dim bool; the running average bin_w_avg only advances where it is true (the
         eager reset samples only when an episode ended)."""
         m = self.motion
+        if self.pools is not None:
+            return self.pools.sample(self, n, env_ids, gate)
         soft = torch.softmax(-25.0 * self.bin_G / self.G_max, 0)
         if gate is None:
             self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
@@ -253,7 +257,7 @@ class TrackingSim:
         dev = self.device
         seeded = None
         if frames is None:
-            frames, bins = self.sample_frames(n)
+            frames, bins = self.sample_frames(n, env_ids=env_ids)
             if self.grip is not None:
                 frames, bins, seeded = self.grip.seed_frames(frames, bins)
         else:
@@ -311,7 +315,7 @@ class TrackingSim:
         d = mask
         d1 = d.unsqueeze(-1)
         if frames is None:
-            frames, bins = self.sample_frames(N, gate=d.any())
+            frames, bins = self.sample_frames(N, gate=d if self.pools is not None else d.any())
             if self.grip is not None:
                 frames, bins, seeded = self.grip.seed_frames(frames, bins)
                 self.grip.seeded.copy_(seeded)

@@ -21,7 +21,8 @@ import os
 
 parser = argparse.ArgumentParser()
 parser.add_argument("ckpts", nargs="+")
-parser.add_argument("--robot", type=str, default="g1")
+parser.add_argument("--robot", type=str, default=None)
+parser.add_argument("--motion_dir", type=str, default=None)
 parser.add_argument("--out", type=str, default="results/metrics")
 args = parser.parse_args()
 
@@ -41,12 +42,14 @@ FLAT_Z = 0.033
 
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
-robot = get_robot(args.robot)
+_args_json = os.path.join(os.path.dirname(args.ckpts[0]), "args.json")
+_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+is_dual = _run_args.get("interface") == "sparse5_velocity"
+robot = get_robot(args.robot or ("g1mj" if is_dual else "g1"))
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpts[0]), "args.json")  # one interface for all checkpoints (load_policy)
-motion.set_interface(json.load(open(_args_json)).get("interface", "joint") if os.path.exists(_args_json) else "joint",
-                     robot.tracked_bodies)
+motion_dir = args.motion_dir or (_run_args.get("motion_dir") if is_dual else None) or robot.motion_dir
+motion = MotionLib.from_dir(motion_dir, robot, kin, dev, labelled=is_dual)
+motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]

@@ -42,10 +42,14 @@ parser.add_argument("--warmup_steps", type=int, default=64, help="sim steps befo
 parser.add_argument("--horizon", type=int, default=32)
 parser.add_argument("--goal_frames", type=int, default=10)
 parser.add_argument("--hist", type=int, default=10)
-parser.add_argument("--interface", type=str, default="joint", choices=("joint", "sparse5"),
+parser.add_argument("--interface", type=str, default="joint", choices=("joint", "sparse5", "sparse5_velocity"),
                     help="reference interface of the policy (motion.INTERFACES): joint = root motion + joint positions / "
                          "velocities per goal frame; sparse5 = pelvis / head / wrist / ankle poses per goal frame and an "
-                         "explicit keypoint-error block for the decoder, with --kp_skip and --kp_aux on by default")
+                         "explicit keypoint-error block for the decoder, with --kp_skip and --kp_aux on by default. "
+                         "sparse5_velocity = labelled 50 Hz NPZs, control_mode 0 for sparse5 or 1 for "
+                         "velocity_command [T, 3] in the pelvis heading frame")
+parser.add_argument("--velocity_env_ratio", type=float, default=0.3,
+                    help="sparse5_velocity: fraction of G1 worlds and policy starts using [vx, vy, wz]")
 parser.add_argument("--obs_err", type=str, default="none", choices=("none", "kp"),
                     help="joint interface: kp = sparse5's wrist / ankle / head error block against the current reference "
                          "frame as a decoder input (newest step only, as sparse5's); computed from the deployed inputs")
@@ -231,11 +235,20 @@ parser.add_argument("--grip_w", type=str, default="3,1,2,0.5,1,1",
                          "(grip.GripCfg)")
 parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight of the load estimator's regression loss")
 args = parser.parse_args()
+DUAL = args.interface == "sparse5_velocity"
+if DUAL:
+    if args.robot != "g1mj" or args.grip or args.obs_err != "none":
+        parser.error("sparse5_velocity uses --robot g1mj without --grip or --obs_err")
+    if not 0 <= args.velocity_env_ratio <= 1:
+        parser.error("--velocity_env_ratio must be between 0 and 1")
+    if args.buffer_steps < args.horizon:
+        parser.error("sparse5_velocity requires --buffer_steps >= --horizon")
+sparse = args.interface == "sparse5" or DUAL
 if args.kp_skip is None:
-    args.kp_skip = args.interface == "sparse5"
+    args.kp_skip = sparse
 if args.kp_aux is None:
-    args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
-assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
+    args.kp_aux = 1.0 if sparse else 0.0
+assert sparse or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux require a sparse5 interface"
 assert not (args.resume and args.init), "--resume or --init"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
 report("start", "载入训练环境", robot=args.robot, interface=args.interface, motion=args.motion_dir or "机器人默认动作库",
@@ -245,10 +258,11 @@ import torch
 import torch.nn as nn
 
 from partymimic.buffer import ReplayBuffer
+from partymimic import dual
 from partymimic.dr import XiLayout
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
-from partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
+from partymimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, inv_dim, unflatten_state
 from partymimic.motion import CONTROL_DT, MotionLib
 import partymimic.networks as networks
 import partymimic.rotations as rotations
@@ -310,7 +324,7 @@ if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.mot
     from partymimic.terrain_infer import build as build_terrain
 
     print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, labelled=DUAL)
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 report("stage", f"动作库已加载 · {len(motion.names)} clips，初始化网络", clips=len(motion.names))
 if args.terrain:
@@ -337,6 +351,9 @@ pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 # every update and the collection step run as CUDA graphs: the sensing chain must be stateless
 assert not pipe.stateful, f"{args.robot}: stateful sensing (filters, delays) is not supported"
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
+pools = dual.TrainingPools(motion, args.num_envs, args.velocity_env_ratio, HZ) if DUAL else None
+ENV_COUNTS = pools.counts if DUAL else (args.num_envs, 0)
+PI_COUNTS = dual.split_count(args.pi_batch, args.velocity_env_ratio) if DUAL else (args.pi_batch, 0)
 GOAL_DIM = motion.goal_dim(K)
 CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
 
@@ -356,12 +373,17 @@ def fit_kp2q(dst: networks.FrozenMLP) -> None:
     """--kp_skip: fit kp2q (goal -> q_ref(f+1) - q0) on all library frames but a held-out 5%, then copy it into dst."""
     report("stage", "五点到关节角预训练 (kp2q)", target=args.kp_steps)
     g = torch.Generator(device=dev).manual_seed(args.seed)
-    perm = torch.randperm(motion.num_frames, device=dev, generator=g)
-    val, tr = perm[: motion.num_frames // 20], perm[motion.num_frames // 20 :]
-    data = lambda f: (motion.goal(f, K), motion.q[motion.future_frames(f, K)[:, 0]] - Q0)  # noqa: E731
-    X0 = motion.goal(tr[torch.randint(len(tr), (65536,), device=dev, generator=g)], K)
+    if DUAL:
+        general = torch.where(motion.control_mode[motion.clip_id] == 0)[0]
+        perm = general[torch.randperm(len(general), device=dev, generator=g)]
+    else:
+        perm = torch.randperm(motion.num_frames, device=dev, generator=g)
+    n_val = max(1, len(perm) // 20) if DUAL else len(perm) // 20
+    val, tr = perm[:n_val], perm[n_val:]
+    data = lambda f: (motion.goal(f, K)[:, :pi.ref_dim], motion.q[motion.future_frames(f, K)[:, 0]] - Q0)  # noqa: E731
+    X0 = motion.goal(tr[torch.randint(len(tr), (65536,), device=dev, generator=g)], K)[:, :pi.ref_dim]
     mu, sd = X0.mean(0), X0.std(0).clamp(min=1e-3)
-    net = networks.mlp(GOAL_DIM, list(widths(args.kp_hidden)), J).to(dev)
+    net = networks.mlp(pi.ref_dim, list(widths(args.kp_hidden)), J).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     t0 = time.time()
     for step in range(args.kp_steps):
@@ -388,7 +410,7 @@ def fit_kp2q(dst: networks.FrozenMLP) -> None:
     report("stage", "准备策略与优化器", kp_result=kp_result)
 
 
-if args.kp_skip:
+if args.kp_skip and ENV_COUNTS[0] and not (DUAL and args.resume):
     fit_kp2q(pi.kp2q)
     torch.cuda.empty_cache()  # the fit's cached blocks would stay out of reach of MuJoCo-Warp's own allocations
 pi_l = copy.deepcopy(pi).to(ldev) if args.pipeline else pi  # --pipeline: the trained policy; pi acts with its copy
@@ -789,6 +811,8 @@ def sample_valid_starts(B: int):
     # starts within H frames of a clip end are invalid, < 1% of a large library); fewer than B valid ones (a library of
     # a few short clips) are repeated cyclically
     lp = args.start_alloc == "lp"
+    if DUAL:
+        return buffer.sample_mode_starts(motion, ENV_COUNTS, PI_COUNTS, Hh, HZ, ALLOC if lp else None)
     s, h = buffer.sample_starts((4 if lp else 2) * B, Hh)
     f = s["f"]
     ok = f + HZ <= motion.clip_end[motion.clip_id[f]]
@@ -1009,9 +1033,11 @@ def policy_step():
         l_sil = (wgt * (((As[0] - a_rec) * ALPHA) ** 2).mean(-1)).mean()
         loss = loss + args.sil * l_sil
         SIL_DIAG[1].copy_(l_sil.detach())
-    if args.kp_aux > 0:
-        q_hat = pi.aux(pi.latent(o_hist0, G_all[0]))
-        l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
+    if args.kp_aux > 0 and PI_COUNTS[0]:
+        # Starts are ordered by mode, so only general clips supervise the auxiliary head.
+        n_kp = PI_COUNTS[0]
+        q_hat = pi.aux(pi.latent(o_hist0[:n_kp], G_all[0, :n_kp]))
+        l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"][:n_kp], K)] - Q0).flatten(1)) ** 2).mean()
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())
     if GRIP:  # the load estimator: regression on the recorded object state (the step into the start state)
@@ -1114,7 +1140,7 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  div_k=args.div_k, div_tau=args.div_tau)
+                  div_k=args.div_k, div_tau=args.div_tau, pools=pools)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
@@ -1134,7 +1160,6 @@ if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
 ALLOC = None
 if args.reset_alloc != "none" or args.start_alloc != "none":
-    from partymimic.mdp import MAX_STEP_REWARD
     from partymimic.spot import Cover
 
     ALLOC = Cover(motion, dev, motion.names, prior=args.motion_prior, m=args.cover_m, cap=args.cover_cap,
@@ -1166,8 +1191,7 @@ def _collect_core():
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
-    pi.goal_norm.update(g)
+    pi.update_norms(o, g, ENV_COUNTS[0])
     a = pi(oh_new, g)
     a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
     out = env.step_core(a)
@@ -1190,6 +1214,8 @@ def _collect_core():
         core["grip"] = torch.stack((on.mean(), (on * gs["drop"]).sum() / n_on, (on * gs["N"]).sum() / n_on,
                                     (on * out["r_grip"]).sum() / n_on / 0.1, (held * (gs["N"] > 2).float()).sum() / n_on,
                                     (held * (1 - gs["sup"])).sum() / n_on))  # fmt: skip
+    if DUAL:
+        core["modes"] = dual.step_stats(env, out, S1, MAX_STEP_REWARD)
     if ALLOC is not None:
         ALLOC.observe(out["f"], out["r"], out["term"])
     out = env.step_tail_masked(out)  # writes f, ep_step, a_prev in place
@@ -1252,6 +1278,8 @@ def collect(n_steps: int, stats: dict, *, prefill: bool = False):
         core = collect_graphed_step()
         sim_steps += args.num_envs
         stats["r"].append(core["r_mean"].clone())
+        if DUAL:
+            stats.setdefault("modes", []).append(core["modes"].clone())
         if GRIP:
             stats.setdefault("grip", []).append(core["grip"].clone())
         # every step appends; steps without an ended episode carry NaN means (skipped in the log)
@@ -1467,7 +1495,8 @@ if start_it == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
-                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "") + "\n")  # fmt: skip
+                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
+                + ("," + ",".join(dual.METRICS) if DUAL else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 LOG_SKIP = "wm_skip" in open(log_path).readline()
@@ -1605,6 +1634,8 @@ for it in range(start_it, args.iterations):
         AL_DIAG = ALLOC.diag() if ALLOC is not None else None
         if LOG_ALLOC:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
+        mode_stats = dual.summarize(stats["modes"]) if DUAL else {}
+        extra.extend(mode_stats.values())
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1616,9 +1647,11 @@ for it in range(start_it, args.iterations):
         report("metrics", completed=it + 1, values=dict(wm_loss=row[3], wm_err8=row[4],
                pi_loss=row[5] if policy_active else None, v_loss=row[6] if policy_active else None,
                sim_rew=row[10], ep_len=row[11], ep_ret_norm=row[12], term_frac=row[13],
-               kp_aux_rms=kp_rms if policy_active else None))
+               kp_aux_rms=kp_rms if policy_active else None, **mode_stats))
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s"
+              + (" | general {general_share:.1%} ret {general_ep_ret:.3f} velocity {velocity_share:.1%} ret {velocity_ep_ret:.3f}"
+                 " xy_err {vel_xy_err:.3f} yaw_err {vel_yaw_err:.3f}".format(**mode_stats) if DUAL else "")
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (f" | kp_aux rms {kp_rms:.4f}" if kp_rms is not None else "")
