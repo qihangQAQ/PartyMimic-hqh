@@ -8,12 +8,13 @@ import mujoco
 import numpy as np
 import torch
 
-from partymimic.g1_blind_walk.config import load_config
+from partymimic.g1_blind_walk.config import POLICY_DIR, load_config
 from partymimic.g1_blind_walk.policy import BlindWalkPolicy, load_actor
 from tools.play_blind_walk import BlindWalkPlayback, KEY_COMMANDS
 from tools.play_dual import Keyboard
 
 
+@unittest.skipUnless(POLICY_DIR.is_dir(), "optional legacy Unitree export")
 class BlindWalkTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -84,7 +85,7 @@ class BlindWalkTest(unittest.TestCase):
         keys = Keyboard(KEY_COMMANDS)
         for key in (glfw.KEY_W, glfw.KEY_A, glfw.KEY_Q):
             keys.on_key(None, key, 0, glfw.PRESS, 0)
-        torch.testing.assert_close(keys.command(), torch.tensor([[1., 0.5, 1.]]))
+        torch.testing.assert_close(keys.command(), torch.tensor([[0.5, 0.5, 1.]]))
         keys.on_key(None, glfw.KEY_W, 0, glfw.RELEASE, 0)
         torch.testing.assert_close(keys.command(), torch.tensor([[0., 0.5, 1.]]))
         keys.on_focus(None, False)

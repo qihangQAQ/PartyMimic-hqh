@@ -46,28 +46,30 @@ def local_pose(trace):
 
 def save_clip(path, trace):
     pos, quat = local_pose(trace)
+    extra = {"gait_phase": trace[:, 71:73]} if trace.shape[1] == 73 else {}
     tmp = path.with_suffix(".tmp")
     with tmp.open("xb") as f:
         np.savez(f, fps=np.array([FPS]), control_mode=np.int8(1),
                  body_pos_w=pos[:, None], body_quat_w=quat[:, None], joint_pos=trace[:, 7:36],
                  velocity_command=trace[:, 36:39], velocity_actual=trace[:, 39:42],
-                 teacher_action=trace[:, 42:71])
+                 teacher_action=trace[:, 42:71], **extra)
     tmp.replace(path)
 
 
 class Recorder:
     """One continuous stream. A failed world can re-warm while others keep walking."""
 
-    def __init__(self, seed, split, world):
+    def __init__(self, seed, split, world, stream_cls=CommandStream):
         self.key = seed, split, world
         self.episode = 0
-        self.stream = CommandStream(*self.key)
+        self.stream_cls = stream_cls
+        self.stream = stream_cls(*self.key)
         self.start = 0
         self.delay = None
 
     def restart(self):
         self.episode += 1
-        self.stream = CommandStream(*self.key, self.episode)
+        self.stream = self.stream_cls(*self.key, self.episode)
         self.start = 0
         self.delay = np.zeros((WARMUP, 3), np.float32)
         self.pending = None

@@ -37,7 +37,7 @@ else:
 
 # Edit these step commands in pelvis heading coordinates (vx m/s, vy m/s, yaw rad/s).
 KEY_COMMANDS = {
-    glfw.KEY_W: ( 1.0,  0.0,  0.0),
+    glfw.KEY_W: ( 0.45,  0.0,  0.0),
     glfw.KEY_S: (-1.0,  0.0,  0.0),
     glfw.KEY_A: ( 0.0, -0.5,  0.0),
     glfw.KEY_D: ( 0.0,  0.5,  0.0),

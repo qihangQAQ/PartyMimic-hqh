@@ -23,7 +23,7 @@ RED, BLUE = "#c74334", "#15649e"
 SETTLING = FPS // 2
 
 
-def load_trace(path, n, limits):
+def load_trace(path, n, limits, *, phase_start=None):
     with np.load(path, allow_pickle=False) as d:
         mode, command = read_control(d, path, n)
         if mode != 1 or (command < limits[:, 0]).any() or (command > limits[:, 1]).any():
@@ -34,6 +34,17 @@ def load_trace(path, n, limits):
                 or actual.shape != (n, 3) or action.shape != (n, 29)):
             raise ValueError(f"{path}: wrong array dimensions")
         trace = np.concatenate((pos[:, 0], quat[:, 0], joint, command, actual, action), 1)
+        if phase_start is not None:
+            phase = d["gait_phase"]
+            if phase.shape != (n, 2) or not np.isfinite(phase).all() or np.any(np.abs(phase) > np.pi + 1e-6):
+                raise ValueError(f"{path}: invalid left/right phase")
+            # Compare on the circle. The 1 Hz clock runs across file boundaries and through stops.
+            t = (phase_start + np.arange(n)) / FPS
+            expected = 2 * np.pi * t[:, None] + np.array([0., -np.pi])
+            standing = (np.linalg.norm(command[:, :2], axis=1) < .01) & (abs(command[:, 2]) < .01)
+            expected[standing] = np.pi
+            if np.max(np.abs(np.sin((phase - expected) / 2))) > .001:
+                raise ValueError(f"{path}: phase disagrees with command or episode clock")
     reason = rejection_reason(trace)
     if reason:
         raise ValueError(f"{path}: {reason}")
@@ -87,6 +98,33 @@ def motion_checks(path, seg, start, end, data, counts, writer):
             writer.writerow((path, t, t + FPS, seg.kind, *seg.target, *measured))
 
 
+def axis_windows(seg, samples, bins):
+    """Average within settled seconds so gait oscillations do not hide a stalled or reversed response."""
+    axes = np.flatnonzero(seg.target)
+    seconds = len(samples) // FPS
+    if len(axes) != 1 or not seconds:
+        return
+    axis = axes[0]
+    target = seg.target[axis]
+    direction = (("forward", "backward"), ("left", "right"), ("yaw_left", "yaw_right"))[axis][target < 0]
+    measured = samples[:seconds * FPS, axis + 3].reshape(seconds, FPS).mean(1) * np.sign(target)
+    bucket = int(abs(target) * 20)
+    bins[direction, bucket].extend((abs(target), float(v)) for v in measured)
+
+
+def write_axis_response(path, bins):
+    with path.open("w", newline="") as stream:
+        table = csv.writer(stream)
+        table.writerow(("direction", "min_inclusive", "max_exclusive", "tested_s", "mean_command",
+                        "mean_along_command", "mae", "below_25pct_s", "below_25pct_percent"))
+        for (direction, bucket), values in sorted(bins.items()):
+            command, actual = np.asarray(values).T
+            low = int((actual < .25 * command).sum())
+            table.writerow((direction, bucket / 20, (bucket + 1) / 20, len(values),
+                            command.mean(), actual.mean(), np.abs(command - actual).mean(),
+                            low, round(100 * low / len(values), 3)))
+
+
 def analyze_split(root, out, split, rows, plans, cfg, writer):
     n = cfg["clip_frames"]
     limits = np.array(cfg["command_limits"], np.float32)
@@ -94,10 +132,20 @@ def analyze_split(root, out, split, rows, plans, cfg, writer):
     steady = np.zeros((len(rows), n), bool)
     kinds, styles = Counter(), Counter()
     counts = defaultdict(lambda: [0, 0])
+    bins = defaultdict(list)
     durations, heights, speeds = [], [], []
+    if cfg.get("reset_each_clip"):
+        from partymimic.g1_blind_walk_xsoma import events, stopgo
+        if Counter(row["mode"] for row in rows) != cfg["mode_counts"][split]:
+            raise ValueError(f"{split}: unexpected stop/go quotas")
+        cycles, pairs = [], []
+        matched_example = None
     for i, row in enumerate(rows):
         path = row["path"]
-        trace = load_trace(root / path, n, limits)
+        phase_start = None
+        if cfg.get("teacher") == "xsoma":
+            phase_start = int(row["start_frame"]) + cfg["warmup_frames"]
+        trace = load_trace(root / path, n, limits, phase_start=phase_start)
         data[i] = trace[:, 36:42]
         heights.append(float(trace[:, 2].min()))
         speeds.append(float(np.abs(np.diff(trace[:, 7:36], axis=0)).max() * FPS))
@@ -117,10 +165,24 @@ def analyze_split(root, out, split, rows, plans, cfg, writer):
             start = max(0, seg.start + seg.ramp + SETTLING)
             steady[i, start:b] = True
             motion_checks(path, seg, start, b, data[i], counts, writer)
+            axis_windows(seg, data[i, start:b], bins)
         if cursor != n:
             raise ValueError(f"{path}: incomplete schedule")
+        if cfg.get("reset_each_clip"):
+            rendered, plan = stopgo.render([(s.start, s.target, s.ramp) for s in plans[path]])
+            if plan != plans[path] or not np.allclose(rendered, data[i, :, :3], atol=1e-6):
+                raise ValueError(f"{path}: inconsistent stop/go ramps")
+            if cfg["profile"] == "stopgo" and split == "train" and not events.complete_stops(trace, plan):
+                raise ValueError(f"{path}: unfinished long stop")
+            cycles.extend(events.measure(path, row["mode"], trace, plan))
+            if row["mode"] == "matched_speed":
+                pair = events.matched_speed(path, trace, plan)
+                pairs.append(pair)
+                if matched_example is None and pair["vx"] == .5 and pair["high_vx"] == .8:
+                    matched_example = i
     flat = data.reshape(-1, 6)
     print(f"Verified {len(rows)} {split} clips, {len(flat):,} frames.", flush=True)
+    write_axis_response(out / f"{split}_axis_response.csv", bins)
     draw(out, split, flat, kinds, durations, heights, speeds)
     example = int(np.argmax(np.std(data[:, :, :3], axis=1).sum(axis=1)))
     preview(out, split, rows[example]["path"], data[example])
@@ -132,7 +194,12 @@ def analyze_split(root, out, split, rows, plans, cfg, writer):
             table.writerow((channel, bucket / 10, (bucket + 1) / 10, total, low, round(100 * low / total, 2)))
             tested[channel] += total
             flagged[channel] += low
-    return dict(clips=len(rows), frames=len(flat), hours=len(flat) / FPS / 3600,
+    extra = {}
+    if cfg.get("reset_each_clip"):
+        extra["stopgo"] = events.report(out, split, cycles, pairs)
+        if matched_example is not None:
+            preview(out, split + "_matched", rows[matched_example]["path"], data[matched_example])
+    return dict(**extra, clips=len(rows), frames=len(flat), hours=len(flat) / FPS / 3600,
                 envs=len({r["env_id"] for r in rows}), example=rows[example]["path"],
                 target_percent={k: round(v * 100 / len(flat), 3) for k, v in kinds.items()},
                 zero_command_percent=float(np.mean((flat[:, :3] == 0).all(axis=1)) * 100),
@@ -218,5 +285,5 @@ def analyze(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("data/blind_walk_processed"))
+    parser.add_argument("--root", type=Path, default=Path("data/xsoma_velocity_basic"))
     analyze(parser.parse_args().root)

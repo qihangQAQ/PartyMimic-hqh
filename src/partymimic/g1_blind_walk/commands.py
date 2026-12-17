@@ -108,3 +108,45 @@ class CommandStream:
             cursor += count
         self.current = replace(self.current, start=self.current.start - frames)
         return commands, segments
+
+
+class XSomaBasicStream(CommandStream):
+    """Independent basic movements. Stops occur naturally, without forced start/stop cycles."""
+
+    weights = dict(stand=10, forward=20, backward=10, lateral=10, turn=10, forward_turn=10,
+                   diagonal=10, omni=5, slow=15)
+    limits = [[-1., 1.], [-.9, .9], [-1., 1.]]
+    _cdf = np.cumsum(list(weights.values()))
+
+    def _target(self):
+        r = self.rng
+        kind = tuple(self.weights)[self._cdf.searchsorted(r.uniform(0, 100), side="right")]
+
+        def signed(lo, hi):
+            return (1 if r.random() < .5 else -1) * r.uniform(lo, hi)
+
+        if kind == "stand":
+            target = (0., 0., 0.)
+        elif kind == "forward":
+            target = (r.uniform(.1, 1.), 0., 0.)
+        elif kind == "backward":
+            target = (-r.uniform(.1, 1.), 0., 0.)
+        elif kind == "lateral":
+            target = (0., signed(.1, .9), 0.)
+        elif kind == "turn":
+            target = (0., 0., signed(.1, 1.))
+        elif kind == "forward_turn":
+            target = (r.uniform(.1, 1.), 0., signed(.1, 1.))
+        elif kind == "slow":
+            # Equal draws of forward, backward, sidestep and in-place turn.
+            direction = r.integers(4)
+            speed = r.uniform(.05, .3)
+            if direction < 2:
+                target = (speed if direction == 0 else -speed, 0., 0.)
+            else:
+                value = speed if r.random() < .5 else -speed
+                target = (0., value, 0.) if direction == 2 else (0., 0., value)
+        else:
+            # Limit combined translation to 1 m/s.
+            target = (signed(.1, .8), signed(.1, .6), signed(.1, 1.) if kind == "omni" else 0.)
+        return kind, target

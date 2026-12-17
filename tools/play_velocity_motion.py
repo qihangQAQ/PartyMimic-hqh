@@ -1,8 +1,8 @@
 """Play a G1 velocity motion in MuJoCo. Red is commanded, blue is measured (if available).
 
     uv run python tools/play_velocity_motion.py
-    uv run python tools/play_velocity_motion.py --dir data/blind_walk_processed/test
-    uv run python tools/play_velocity_motion.py --motion data/bones_processed/motions/walk_sideway_090_stop_001__A029.npz
+    uv run python tools/play_velocity_motion.py --dir data/xsoma_velocity_basic/test
+    uv run python tools/play_velocity_motion.py --motion data/xsoma_velocity_basic/motions/blind_train_000000.npz
 
 Space pauses or resumes, Left/Right step while paused, R replays, Esc exits.
 N/P select the next/previous clip, M picks a random clip. Drag to orbit, scroll to zoom.
@@ -167,7 +167,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--motion", type=Path, help="50 Hz G1 velocity motion (.npz)")
-    group.add_argument("--dir", type=Path, default=Path("data/blind_walk_processed/motions"),
+    group.add_argument("--dir", type=Path, default=Path("data/xsoma_velocity_basic/motions"),
                        help="Directory of velocity clips, random start")
     args = parser.parse_args()
     if args.motion and args.motion.suffix != ".npz":

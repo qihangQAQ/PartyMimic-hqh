@@ -45,25 +45,26 @@ Common options: `--ref_enc xattn` (cross-attention reference encoder; on 24 GB a
 seats, stairs and walls inferred per clip and checked on the first run), `--pipeline` (two GPUs),
 `--init <run>/last.pt` (fine-tune). `uv run python -m partymimic.train -h` lists all.
 
-### G1 BlindWalk in MuJoCo
+### XSoma G1 BlindWalk v2 in MuJoCo
 
-Run the 29-DoF velocity teacher on flat ground from the project root. The viewer loads
-`checkpoints/g1_blind_walk/` and runs locally without robot communication or motion recording.
+From the project root, play the averaged policy from XSoma run `g1_blind_walk_v2_30min`.
+The PyTorch player reads the original NPZ directly and runs in local MuJoCo without JAX,
+the XSoma checkout, robot communication or motion recording.
 
 ```bash
-uv run python tools/play_blind_walk.py                       # ONNX, as deployed
-uv run python tools/play_blind_walk.py --backend torchscript  # same policy exported to PyTorch
+uv run python tools/play_blind_walk_xsoma.py
+uv run python tools/play_blind_walk_xsoma.py --ckpt checkpoints/g1_blind_walk_xsoma/0029.npz
 ```
 
-Hold **W/S** for forward/backward (+1.0/−0.6 m/s), **A/D** for left/right (+0.5/−0.5 m/s),
+Hold **W/S** for forward/backward (+0.2/−0.6 m/s), **A/D** for left/right (+0.5/−0.5 m/s),
 and **Q/E** to turn left/right (+1/−1 rad/s). Combine keys to walk and turn. Release the keys
 or press **Space** to stop, **R** to reset, and **Esc** to exit. The plots compare the command
 (red) with measured pelvis velocity in the heading frame (blue) over the last 10 seconds.
 
-The policy runs at 50 Hz with five frames of history per observation term. The simulator uses
-the G1 MJCF with the teacher's gains, initial pose and actuator limits. It updates joint targets
-every 1 ms, limiting each change to 0.02 rad as in the BlindWalk deployment controller.
-Run the CPU checks with `uv run python -m unittest discover -s tests -p test_blind_walk.py`.
+Edit `KEY_COMMANDS` in `tools/play_blind_walk_xsoma.py` to change the step inputs.
+The 50 Hz actor uses a 1 Hz gait clock and the previous raw action. The simulator uses
+the XSoma G1 MJCF with mjlab's visual meshes and computes explicit PD torques every 5 ms.
+Run the CPU checks with `uv run python -m unittest discover -s tests -p test_blind_walk_xsoma.py`.
 
 ### Convert BONES-SEED G1 to General motions
 
@@ -83,21 +84,31 @@ to `data/bones_general_processed/motions/` and clips shorter than 33 frames to t
 `short/` directory. See `metadata/manifest.csv`, `analysis/summary.json` and `analysis/issues.csv`
 under the output directory. Resuming rereads the gzip stream and validates completed clips.
 
-### Collect and inspect G1 BlindWalk motions
+### Collect and inspect XSoma Basic velocity motions
 
-Run from the project root on a CUDA machine. The optional verification compares the batched
-TorchScript teacher against the native MuJoCo ONNX controller. Collection requires an empty
-output directory. Use a different `--output` for subsequent runs.
+The default teacher is XSoma BlindWalk v2 (0029, averaged weights). Run verification and
+collection from the project root on a CUDA machine. Verification compares the batched
+MuJoCo Warp controller with native playback and checks clock continuity and partial resets.
+Use a fresh output directory for each run. The pilot uses a separate seed and directory.
 
 ```bash
-uv run python tools/data/generate_velocity_motion.py --verify
-uv run python tools/data/generate_velocity_motion.py --num_envs 1024 --hours 50 --test_hours 1.2 \
-  --clip_duration 20 --seed 42 --output data/blind_walk_processed
-uv run python tools/data/analyze_velocity_motion.py --root data/blind_walk_processed
+uv run python tools/data/generate_velocity_motion.py --teacher xsoma --verify
+uv run python tools/data/generate_velocity_motion.py --teacher xsoma --num_envs 30 --hours 0.5 --test_hours 0 \
+  --clip_duration 20 --seed 1042 --output data/xsoma_velocity_pilot
+uv run python tools/data/analyze_velocity_motion.py --root data/xsoma_velocity_pilot
+uv run python tools/data/generate_velocity_motion.py --teacher xsoma --num_envs 1024 --hours 50 --test_hours 1.2 \
+  --clip_duration 20 --seed 42 --output data/xsoma_velocity_basic
+uv run python tools/data/analyze_velocity_motion.py --root data/xsoma_velocity_basic
 uv run python tools/play_velocity_motion.py
-uv run python tools/play_velocity_motion.py --dir data/blind_walk_processed/test
-uv run python tools/play_velocity_motion.py --motion data/blind_walk_processed/motions/blind_train_000000.npz
+uv run python tools/play_velocity_motion.py --dir data/xsoma_velocity_basic/test
+uv run python tools/play_velocity_motion.py --motion data/xsoma_velocity_basic/motions/blind_train_000000.npz
 ```
+
+Basic draws independent targets with 10% stand, 20% forward, 10% each backward, lateral,
+turn, forward-turn and diagonal, 5% omnidirectional and 15% slow. Slow samples choose
+forward, backward, sidestep or turn with equal probability and magnitude 0.05–0.30
+(m/s or rad/s). Other single-axis commands use magnitudes 0.1–1.0, capped at 0.9 for
+sideways translation. No dedicated stop/go cycles are inserted.
 
 The viewer opens a random clip from `motions/` by default. **P/N** select the previous/next clip,
 **M** picks another random clip, **R** replays, **Space** pauses and **Left/Right** step while paused.
@@ -105,8 +116,8 @@ Red shows the command and blue shows measured velocity when available.
 
 The defaults assign 1,000 independent worlds to `motions/` and 24 to `test/` on flat ground.
 Each world warms up for 2 s. Command segments last 0.5–15 s and include full stops, steps,
-smooth changes and long holds. Splitting the recording every 20 s preserves policy history,
-joint targets and commands. Invalid clips trigger a reset and warm-up for the affected world.
+smooth changes and long holds. Splitting the recording every 20 s preserves the gait clock,
+previous action and commands. Invalid clips trigger a reset and warm-up for the affected world.
 The collector rounds each quota up to whole clips and replaces rejected recordings.
 Use `--test_hours 0` for a single pool. This workflow writes only velocity motions and their reports.
 
@@ -118,7 +129,8 @@ that row's action, before integration. The first pelvis xy and yaw are zero in e
 | `body_pos_w`, `body_quat_w` | T × 1 × 3, T × 1 × 4 | Pelvis position in metres, wxyz quaternion |
 | `joint_pos` | T × 29 | G1 SDK order, radians |
 | `velocity_command`, `velocity_actual` | T × 3 | Forward, left (m/s), yaw rate (rad/s) in pelvis heading coordinates |
-| `teacher_action` | T × 29 | Raw actor output in policy order, before scaling and target rate limits |
+| `teacher_action` | T × 29 | Raw actor output before clipping and scaling, in G1 SDK order for XSoma |
+| `gait_phase` | T × 2 | XSoma left/right gait phases in radians, both π while standing |
 
 `metadata/` contains the collection config with the joint mapping, a clip manifest, segment
 schedule and rejection log. Negative segment starts refer to a command carried over from the
@@ -128,18 +140,31 @@ step or ramp ends and staying inside a single segment and clip. For pure transla
 commands ≥0.2 m/s whose mean measured velocity vector has magnitude <0.05 m/s. For pure
 turns the thresholds are 0.4 and 0.1 rad/s respectively. Review `low_response.csv` for
 frame ranges and `*_response_by_speed.csv` for rates. The check preserves the original clips.
+The separate `*_axis_response.csv` reports single-axis commands down to 0.05, in bins of
+0.05. It uses the signed velocity along the commanded direction, and counts windows below
+25% of the requested magnitude, including reverse motion. The analyzer also checks XSoma
+phases against the episode clock and verifies that train/test worlds are disjoint.
+
+For the original Unitree teacher, pass `--teacher unitree` to the collector or use
+`tools/play_blind_walk.py`. Both require the optional `exported/` and `params/` under
+`data/legacy/g1_blind_walk/`. To recover the files from this repository's history, use
+`mkdir -p data/legacy && git archive f338adf checkpoints/g1_blind_walk | tar -x -C data/legacy --strip-components=1`.
+Analysis and playback of existing motion files work without these assets.
 
 ### G1 dual Transformer
 
 Start a new run with labelled 50 Hz clips. Set `control_mode=0` for five-point tracking or
 `control_mode=1` for velocity control with a per-frame `velocity_command` of shape `[T, 3]` (vx, vy, yaw rate).
 The 70/30 split applies to both environments and policy batches.
+The example uses the 200 h General subset and the XSoma Basic training clips. If the
+subset is missing, run `uv run python tools/data/subset_general_motion.py --hours 200`
+after the full General conversion.
 
 ```bash
-run=logs/g1_dual_transformer_v2
+run=logs/g1_dual_transformer_xsoma_basic
 bash scripts/train.sh "$run" --robot g1mj \
-  --general_motion_dir data/bones_general_processed/motions \
-  --velocity_motion_dir data/blind_walk_processed/motions \
+  --general_motion_dir data/bones_general_200h/motions \
+  --velocity_motion_dir data/xsoma_velocity_basic/motions \
   --interface sparse5_velocity --ref_enc dual_transformer --velocity_env_ratio 0.3 \
   --num_envs 512 --buffer_steps 256 --pi_batch 256 --wm_batch 512 \
   --vel_est_weight 1.0 --iterations 12000 --ckpt_every 2000

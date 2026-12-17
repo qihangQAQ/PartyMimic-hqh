@@ -14,7 +14,7 @@ from mjlab.entity import EntityArticulationInfoCfg
 from partymimic.motion import CONTROL_DT
 from partymimic.robot import RobotSpec, get_robot
 
-POLICY_DIR = Path(__file__).resolve().parents[3] / "checkpoints/g1_blind_walk"
+POLICY_DIR = Path(__file__).resolve().parents[3] / "data/legacy/g1_blind_walk"
 # CtrlFSM.h and FSM.BlindWalk in robots/g1_29dof/config/config.yaml.
 PHYSICS_DT = 0.001
 MAX_TARGET_DELTA = 0.02  # radians per FSM tick
@@ -54,6 +54,11 @@ def _actuator(name, kp, kd, groups):
 def load_config() -> BlindWalkConfig:
     """Build an isolated robot spec, leaving the tracking robot's defaults intact."""
     params = POLICY_DIR / "params"
+    if not params.is_dir():
+        raise FileNotFoundError(
+            f"Legacy Unitree BlindWalk assets are optional. Restore params/ and exported/ under {POLICY_DIR} "
+            "or run tools/play_blind_walk_xsoma.py for the current teacher."
+        )
     deploy = yaml.load((params / "deploy.yaml").read_text(), Loader=_ExportLoader)
     env = yaml.load((params / "env.yaml").read_text(), Loader=_ExportLoader)
     training = env["scene"]["robot"]
